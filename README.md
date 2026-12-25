@@ -4,11 +4,11 @@
 
 ## [下载 Windows x64 公开测试版 v0.1.0](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.0)
 
-在发布页的 Assets 中选择 `Portable.exe` 结尾的免安装版或 `Setup.exe` 结尾的安装包。两者均未进行数字签名，Windows 可能提示未知发布者。请从本仓库下载，并按[使用说明](使用说明.md)对照 `SHA256SUMS.txt` 校验。需要 Chrome 或 Edge，无需另装 Node.js。
+在发布页的 Assets 中选择 `Portable.exe` 结尾的免安装版或 `Setup.exe` 结尾的安装包。两者均未进行数字签名，Windows 可能提示未知发布者。需要 Chrome 或 Edge，无需另装 Node.js。
 
 ## 来源与致谢
 
-本项目基于 [ThisIsLittleSky/grabber](https://github.com/ThisIsLittleSky/grabber) 独立维护。感谢原作者 [ThisIsLittleSky](https://github.com/ThisIsLittleSky) 开源选课工具、提供基础实现和接口分析文档；桌面端工程骨架取自 [electron-vite-vue](https://github.com/electron-vite/electron-vite-vue)（同样遵循 MIT 许可）。本项目在此基础上增加了多页签自动发现、教学班优先级筛选、冲突保护、Windows 单窗口桌面端与离线回归测试。
+本项目基于 [ThisIsLittleSky/grabber](https://github.com/ThisIsLittleSky/grabber) 独立维护。感谢原作者 [ThisIsLittleSky](https://github.com/ThisIsLittleSky) 开源选课工具、提供基础实现和接口分析文档；桌面端工程骨架取自 [electron-vite-vue](https://github.com/electron-vite/electron-vite-vue)。本项目在此基础上增加了多页签自动发现、教学班优先级筛选、冲突保护、Windows 单窗口桌面端与离线回归测试。
 
 保留原项目与桌面模板的版权声明，两份 MIT 许可分别保存于 [LICENSE](LICENSE) 与 [desktop/LICENSE-TEMPLATE-MIT.txt](desktop/LICENSE-TEMPLATE-MIT.txt)。
 
