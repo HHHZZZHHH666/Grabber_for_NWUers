@@ -1,41 +1,27 @@
-// grab.js — 选课抢课独立工具主流程
+// grab.js — 选课抢课独立工具主流程（已针对 NWU 正方教务 9.0 适配加固）
 //
-// 流程：载入配置/模板/会话 → （无会话则）弹出浏览器手动登录+网络层抓模板 →
-// 保存会话 → 用纯 HTTP 请求（带 JSESSIONID/route cookie）跑抢课循环。
+// 流程：载入配置/模板/会话 → （无会话则）弹出浏览器登录 + 采集页面隐藏参数/页签/请求模板 →
+// 保存会话 → 用纯 HTTP 请求（带 JSESSIONID/route cookie + ?gnmkdm=N253512）跑抢课循环。
 //
-// 安全约束（用户确认）：绝不自动登录（登录偶发验证码，用户人手处理）；
-// 冲突自动退选仅限 kklxdm=10 且 rwlx=2 的可退选修课，其余只告警不动手。
+// 安全约束：登录出现验证码由用户人工处理；
+// 默认 autoDropOnConflict=false，开启后也仅退 kklxdm=10 且 rwlx=2 的可退选修课。
 'use strict';
 var fs = require('fs');
 var path = require('path');
-var playwright;
-try { playwright = require('playwright'); }
-catch (e) {
-  console.error('缺少依赖 playwright。请在 grabber 目录运行: npm install');
-  process.exit(1);
-}
-
-var cfg = loadConfig();
 var notifyMod = require('./lib/notify');
-var logger = notifyMod.makeLogger(cfg);
-var log = logger.log;
-var notify = logger.notify;
-var beep = notifyMod.beep;
 var params = require('./lib/params');
 var matchLib = require('./lib/match');
 var conflictLib = require('./lib/conflict');
+var discoveryLib = require('./lib/discovery');
 
-var templates = { ctx: null, query: null, submit: null, xkkz: null };
-var state = {
-  targets: [],
-  njdm: [],      // 年级过滤（来自 targets.njdm_id）
-  querying: false,
-  dryRun: !!cfg.dryRun,
-  interval: cfg.intervalSec >= 1 ? cfg.intervalSec : 2.5,
-  kklxdm: String(cfg.kklxdm || '10'),
-  claim: {},      // kch -> true（已抢成，永久停）
-  cooldown: {}    // kch -> 时间戳（冷却到点后再试）
-};
+var _playwrightCache = null;
+function getPlaywright() {
+  if (_playwrightCache) return _playwrightCache;
+  try { _playwrightCache = require('playwright'); return _playwrightCache; }
+  catch (e) {
+    throw new Error('缺少依赖 playwright。请在 grabber 目录运行: npm install');
+  }
+}
 
 function SessionError(message) { this.name = 'SessionError'; this.message = message || '会话失效'; }
 SessionError.prototype = Object.create(Error.prototype);
@@ -45,19 +31,256 @@ function NoClassError(message) { this.name = 'NoClassError'; this.message = mess
 NoClassError.prototype = Object.create(Error.prototype);
 NoClassError.prototype.constructor = NoClassError;
 
-/* ---------------------------- 配置/状态读写 ---------------------------- */
+function createMemoryLogger() {
+  var lines = [];
+  var notifications = [];
+  function log(msg, level) {
+    lines.push({ t: Date.now(), level: level || 'info', msg: String(msg) });
+  }
+  function notify(title, body) {
+    notifications.push({ t: Date.now(), title: String(title || ''), body: String(body || '') });
+    log('[通知] ' + title + (body ? ' - ' + body : ''), 'warn');
+  }
+  return { log: log, notify: notify, lines: lines, notifications: notifications };
+}
 
-function loadConfig() {
+function cancellableSleep(ms) {
+  return new Promise(function (resolve) {
+    var t = setTimeout(function () {
+      clearTimeout(t);
+      resolve();
+    }, ms);
+  });
+}
+
+function resolveStrictBool(obj, key, defaultVal) {
+  if (!obj || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) {
+    return defaultVal;
+  }
+  var v = obj[key];
+  if (typeof v !== 'boolean') {
+    throw new Error('配置项 ' + key + ' 只允许布尔值(true/false)，当前值非法: ' +
+      (v === null ? 'null' : JSON.stringify(v)));
+  }
+  return v;
+}
+
+function validateConfig(rawCfg) {
+  var cfg = Object.assign({}, rawCfg || {});
+  cfg.base = String(cfg.base || '').replace(/\/+$/, '');
+  if (!cfg.base) throw new Error('config.json 缺少 base');
+  cfg.indexPath = cfg.indexPath || '/xsxk/zzxkyzb_cxZzxkYzbIndex.html';
+  cfg.gnmkdm = cfg.gnmkdm || 'N253512';
+  cfg.dryRun = resolveStrictBool(cfg, 'dryRun', true);
+  cfg.autoDropOnConflict = resolveStrictBool(cfg, 'autoDropOnConflict', false);
+  cfg.checkSeat = resolveStrictBool(cfg, 'checkSeat', true);
+  matchLib.validateTargets(cfg.targets);
+  return cfg;
+}
+
+function trimId(v) {
+  return v == null ? '' : String(v).trim();
+}
+
+function isSameCourse(a, b) {
+  if (!a || !b) return false;
+  var aId = trimId(a.kch_id);
+  var bId = trimId(b.kch_id);
+  if (aId && bId) return aId === bId;
+  var aKch = trimId(a.kch);
+  var bKch = trimId(b.kch);
+  if (aKch && bKch) return aKch === bKch;
+  return false;
+}
+
+function getCourseKey(course) {
+  if (!course) return '';
+  var kch = trimId(course.kch);
+  if (kch) return kch;
+  var kchId = trimId(course.kch_id);
+  if (kchId) return kchId;
+  return trimId(course.jxb_id) || trimId(course.kcmc);
+}
+
+function parseNonNegInt(v) {
+  if (typeof v === 'number') {
+    return Number.isInteger(v) && v >= 0 ? v : null;
+  }
+  if (typeof v === 'string') {
+    var s = v.trim();
+    if (!/^\d+$/.test(s)) return null;
+    var n = Number(s);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function computeSeat(detail) {
+  var cap = parseNonNegInt(detail && detail.jxbrl);
+  var used = parseNonNegInt(detail && detail.yxzrs);
+  if (cap === null || used === null) return { known: false, cap: null, used: null, seat: null };
+  return { known: true, cap: cap, used: used, seat: Math.max(0, cap - used) };
+}
+
+function classifyCandidates(matched, checkSeat, minSeat) {
+  var stats = { noCred: 0, unknownSeat: 0, lowSeat: 0 };
+  var list = Array.isArray(matched) ? matched : [];
+  var threshold = Math.max(1, parseInt(minSeat, 10) || 1);
+  for (var i = 0; i < list.length; i++) {
+    var d = list[i];
+    if (!d || !d.do_jxb_id || !String(d.do_jxb_id).trim()) {
+      stats.noCred++;
+      continue;
+    }
+    var seatInfo = computeSeat(d);
+    if (!seatInfo.known) {
+      stats.unknownSeat++;
+    } else if (checkSeat && seatInfo.seat < threshold) {
+      stats.lowSeat++;
+    }
+  }
+  return stats;
+}
+
+function formatSkipSummary(stats) {
+  stats = stats || { noCred: 0, unknownSeat: 0, lowSeat: 0 };
+  var parts = [];
+  if (stats.noCred > 0) parts.push('缺少提交凭据 ' + stats.noCred + ' 个');
+  if (stats.unknownSeat > 0) parts.push('余量未知 ' + stats.unknownSeat + ' 个');
+  if (stats.lowSeat > 0) parts.push('余量不足 ' + stats.lowSeat + ' 个');
+
+  if (parts.length === 1) {
+    if (stats.noCred > 0) return { tag: '[缺少提交凭据]', level: 'warn', text: parts[0] };
+    if (stats.unknownSeat > 0) return { tag: '[余量未知]', level: 'warn', text: parts[0] };
+    return { tag: '[余量不足]', level: 'dim', text: parts[0] };
+  }
+  if (parts.length > 1) {
+    return { tag: '[候选班未就绪]', level: 'warn', text: parts.join('、') };
+  }
+  return { tag: '[候选班未就绪]', level: 'dim', text: '无可用候选班' };
+}
+
+function stripTemplateSecrets(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  var out = params.deepCopy(obj);
+  if (out && typeof out === 'object') {
+    delete out.jxb_ids;
+    delete out.do_jxb_id;
+  }
+  return out;
+}
+
+function loadConfigFile() {
   var file = path.join(__dirname, 'config.json');
   var cfg = {};
   try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
     console.error('无法读取 config.json: ' + e.message);
     process.exit(1);
   }
-  cfg.base = String(cfg.base || '').replace(/\/+$/, '');
-  if (!cfg.base) { console.error('config.json 缺少 base'); process.exit(1); }
   return cfg;
 }
+
+function createGrabber(options) {
+  options = options || {};
+  var cfg = validateConfig(options.cfg || {});
+  var logger = options.logger || createMemoryLogger();
+  var log = logger.log;
+  var notify = logger.notify;
+  var beep = typeof options.beep === 'function' ? options.beep : function () {};
+  var clock = options.clock || {};
+  var now = typeof clock.now === 'function' ? clock.now : function () { return Date.now(); };
+  var activeTimers = new Set();
+  function clearAllTimers() {
+    activeTimers.forEach(function (entry) {
+      clearTimeout(entry.timer);
+      activeTimers.delete(entry);
+      try { entry.resolve(); } catch (e) {}
+    });
+  }
+  function managedSleep(ms) {
+    if (state && state.stopped) return Promise.resolve();
+    return new Promise(function (resolve) {
+      var entry = { timer: null, resolve: resolve };
+      entry.timer = setTimeout(function () {
+        activeTimers.delete(entry);
+        resolve();
+      }, ms);
+      activeTimers.add(entry);
+    });
+  }
+  var sleep = typeof clock.sleep === 'function' ? clock.sleep : managedSleep;
+  var maxRounds = Math.max(0, parseInt(options.maxRounds, 10) || 0);
+  var bindProcessExit = !!options.bindProcessExit;
+  var ensureLoginOverride = typeof options.ensureLogin === 'function' ? options.ensureLogin : null;
+  var discoverOverride = typeof options.discover === 'function' ? options.discover : null;
+
+  var initTpl = options.templates || {};
+  var discovery = discoveryLib.createDiscovery({ now: now, initialTemplates: initTpl });
+  var templates = {
+    ctx: null,
+    query: null,
+    submit: null,
+    xkkz: null,
+    pageParams: null,
+    tabs: [],
+    tabParamsByKey: {}
+  };
+  discovery.syncToTemplates(templates);
+
+  var kklxOverrideStr = cfg.kklxdm != null ? String(cfg.kklxdm).trim() : '';
+  var state = {
+    rules: matchLib.buildRules(cfg.targets, { strictLegacy: true }),
+    querying: false,
+    dryRun: cfg.dryRun,
+    checkSeat: cfg.checkSeat,
+    minSeat: Math.max(1, parseInt(cfg.minSeat, 10) || 1),
+    autoDropOnConflict: cfg.autoDropOnConflict,
+    interval: cfg.intervalSec >= 1 ? cfg.intervalSec : 2.5,
+    pageSize: Math.max(10, parseInt(cfg.pageSize, 10) || 50),
+    maxPages: Math.max(1, parseInt(cfg.maxPages, 10) || 10),
+    kklxdm: kklxOverrideStr,
+    activeTabKey: '',
+    lastSwitchAt: 0,
+    tabParams: {},          // 从 zzxkyzb_cxZzxkYzbDisplay.html 返回 HTML 解析出的当前页签隐藏参数
+    tabCooldown: {},        // tabKey -> 时间戳（单页签切换/查询失败冷却，不阻塞其他页签）
+    claim: {},              // courseKey -> true（仅明确成功或核实已选时置 true）
+    selecting: {},          // courseKey -> true（处理中互斥锁，异常与提前返回均在 finally 释放）
+    manualHold: {},         // courseKey -> true（退课后重选未确认，等待人工核对）
+    cooldown: {},           // courseKey -> 时间戳（课程级冷却：无班/异常/冲突/满员）
+    ruleCooldown: {},       // ruleId::courseKey -> 时间戳（规则级过滤未命中冷却）
+    stopped: false,
+    discoveryReminded: false,
+    allDoneReminded: false,
+    exitCode: 0
+  };
+  var roundSeq = 0;
+  function createRoundContext() {
+    return {
+      id: ++roundSeq,
+      detailCache: {},
+      freshDetails: typeof WeakMap === 'function' ? new WeakMap() : null
+    };
+  }
+  function isSubmitArmed() {
+    return state.dryRun === false && !state.stopped;
+  }
+  Object.defineProperty(state, 'submitArmed', {
+    get: isSubmitArmed,
+    enumerable: true,
+    configurable: false
+  });
+  var disposedContexts = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function getActiveTimerCount() {
+    return activeTimers.size;
+  }
+
+  function stop() {
+    state.stopped = true;
+    clearAllTimers();
+  }
+
+/* ---------------------------- 配置/状态读写 ---------------------------- */
 
 function loadJson(file) {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, file), 'utf8')); } catch (e) { return null; }
@@ -73,20 +296,19 @@ function apiHeaders() {
   return {
     'Accept': 'application/json, text/javascript, */*; q=0.01',
     'X-Requested-With': 'XMLHttpRequest',
-    'Origin': cfg.base,
+    'Origin': params.getOrigin(cfg.base),
     'Referer': cfg.base + cfg.indexPath + '?gnmkdm=' + cfg.gnmkdm
   };
 }
 
 // 用会话 cookie 建一个独立的请求上下文（抢课循环走纯 HTTP，不依赖页面）
-// 用 storageState 选项加载 state.json 的 cookie（APIRequestContext 无 addCookies）
 async function makeRequestContext() {
   var opts = { extraHTTPHeaders: apiHeaders() };
   var st = loadState();
   if (st && Array.isArray(st.cookies) && st.cookies.length) {
-    opts.storageState = cfg.stateFile || 'state.json';
+    opts.storageState = path.join(__dirname, cfg.stateFile || 'state.json');
   }
-  return await playwright.request.newContext(opts);
+  return await getPlaywright().request.newContext(opts);
 }
 
 /* ---------------------------- 请求与响应解析 ---------------------------- */
@@ -97,20 +319,72 @@ function parseRes(text) {
   try { return JSON.parse(t); } catch (e) { return t; }
 }
 
-async function apiPost(rc, pathname, obj) {
+function looksLikeLoginHtml(html) {
+  var s = String(html || '');
+  return /login_slogin|id=["']yhm["']|id=["']csrftoken["']|用户登录/i.test(s);
+}
+
+async function apiPost(rc, pathname, obj, opts) {
+  opts = opts || {};
   var form = params.flatten(obj || {});
-  var res = await rc.post(cfg.base + pathname, { form: form });
+  var fullPath = params.withGnmkdm(pathname, cfg.gnmkdm);
+  var res = await rc.post(cfg.base + fullPath, { form: form });
   var status = res.status();
   var text = await res.text();
   if (status < 200 || status >= 300) throw new Error('HTTP ' + status);
   var t = String(text || '').trim();
+  if (opts.expectHtml) {
+    if (looksLikeLoginHtml(t)) {
+      throw new SessionError('切页签返回登录页（可能登录失效/会话过期）');
+    }
+    return t;
+  }
   if (t.charAt(0) === '<') {
     throw new SessionError('收到HTML响应（可能登录失效/会话过期），长度' + t.length);
   }
   return parseRes(t);
 }
 
-/* ---------------------------- 模板采集（网络层） ---------------------------- */
+async function apiGetHtml(rc, pathname) {
+  if (!rc || typeof rc.get !== 'function') return null;
+  var fullPath = params.withGnmkdm(pathname, cfg.gnmkdm);
+  var res = await rc.get(cfg.base + fullPath);
+  var status = res.status();
+  var text = await res.text();
+  if (status < 200 || status >= 300) throw new Error('HTTP ' + status);
+  var t = String(text || '').trim();
+  if (looksLikeLoginHtml(t)) {
+    throw new SessionError('自动发现页签返回登录页（可能登录失效/会话过期）');
+  }
+  return t;
+}
+
+async function tryDiscoverRuntime(rc, reason) {
+  if (discoverOverride) {
+    var customRes = await discoverOverride(rc, discovery, reason || 'auto');
+    discovery.syncToTemplates(templates);
+    if (customRes && typeof customRes === 'object') return customRes;
+    var tabsAfterCustom = discovery.getCandidateTabs(cfg.kklxdm);
+    return { ok: tabsAfterCustom.length > 0, tabCount: tabsAfterCustom.length };
+  }
+  if (!rc || typeof rc.get !== 'function') {
+    return { ok: false, tabCount: discovery.getCandidateTabs(cfg.kklxdm).length };
+  }
+  var indexPathWithLayout = cfg.indexPath + '?gnmkdm=' + cfg.gnmkdm + '&layout=default';
+  var html = await apiGetHtml(rc, indexPathWithLayout);
+  if (!html) return { ok: false, tabCount: 0 };
+  var res = discovery.ingestIndexHtml(html);
+  discovery.syncToTemplates(templates);
+  if (res.parsedTabCount > 0) {
+    log('[自动发现] 已从选课页自动发现 ' + res.parsedTabCount + ' 个候选页签: ' +
+        discovery.getCandidateTabs(cfg.kklxdm).map(function (t) {
+          return t.name + '(kklxdm=' + t.kklxdm + ')';
+        }).join(' / '), 'ok');
+  }
+  return res;
+}
+
+/* ---------------------------- 模板与页签采集（网络层 + DOM） ---------------------------- */
 
 var XH_KINDS = [
   ['jxb', /JxbWithKch/],
@@ -132,24 +406,25 @@ function classify(url) {
 
 function observe(kind, o) {
   if (!o) return;
-  if (o.bh_id && (!templates.ctx || !templates.ctx.jg_id)) {
-    templates.ctx = params.deepCopy(o);
+  var hadCtx = !!(templates.ctx && templates.ctx.jg_id);
+  var hadXkkz = !!templates.xkkz;
+  discovery.observeRequest(kind, o);
+  discovery.syncToTemplates(templates);
+  if (!hadCtx && templates.ctx && templates.ctx.jg_id) {
     log('✓ 上下文 ctx 已采集', 'ok');
   }
   if (kind === 'part') {
-    templates.query = params.deepCopy(o);
     log('✓ 查询模板已采集', 'ok');
-    if (!templates.ctx && o.bh_id) { templates.ctx = params.deepCopy(o); log('✓ 上下文 ctx 已采集', 'ok'); }
   }
   if (kind === 'submit') {
-    templates.submit = params.deepCopy(o);
-    log('✓ 提交模板已采集（真实选课参数）', 'ok');
+    log('✓ 提交模板已采集（真实选课参数，已剥离一次性凭据）', 'ok');
   }
   if (kind === 'jxb') {
-    log('[观察] 页面教学班详情请求参数: ' + JSON.stringify(o), 'dim');
+    log('[观察] 页面教学班详情请求参数已捕获', 'dim');
   }
-  var xk = params.pickXkkzFromObj(o);
-  if (xk && !templates.xkkz) { templates.xkkz = xk; log('✓ xkkz_id 已采集', 'ok'); }
+  if (!hadXkkz && templates.xkkz) {
+    log('✓ xkkz_id 已采集', 'ok');
+  }
 }
 
 function attachCapture(page) {
@@ -164,15 +439,74 @@ function attachCapture(page) {
   });
 }
 
-// 用 config 里 login.username/password 预填登录表单。
-// 正方登录框常见选择器：#yhm 用户名 / #mm 密码 / #dl 登录按钮；有验证码(#yzm)则停手等用户补。
-async function autoFillLogin(page) {
+// 从选课页 DOM 读取全部隐藏域参数与所有课程页签（kklxdm / xkkz_id 等）
+async function capturePageMeta(page) {
+  try {
+    var meta = await page.evaluate(function () {
+      var hidden = {};
+      var inputs = document.querySelectorAll('input[type="hidden"], input[id]');
+      for (var i = 0; i < inputs.length; i++) {
+        var el = inputs[i];
+        var type = (el.getAttribute('type') || '').toLowerCase();
+        if (type && type !== 'hidden') continue;
+        var k = el.id || el.name;
+        if (k && el.value !== undefined) hidden[k] = String(el.value);
+      }
+      var rawTabs = [];
+      var anchors = document.querySelectorAll('#nav_tab a');
+      if (!anchors.length) anchors = document.querySelectorAll('a[id^="tab_kklx_"]');
+      for (var j = 0; j < anchors.length; j++) {
+        rawTabs.push({
+          onclick: anchors[j].getAttribute('onclick') || '',
+          name: (anchors[j].textContent || '').trim()
+        });
+      }
+      var iskxkEl = document.getElementById('iskxk');
+      var isinxksjEl = document.getElementById('isinxksj');
+      var nodataEl = document.querySelector('.nodata');
+      var pageStatus = {
+        iskxk: iskxkEl ? String(iskxkEl.value || '') : '',
+        isinxksj: isinxksjEl ? String(isinxksjEl.value || '') : '',
+        nodata: nodataEl ? String(nodataEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        isXsxkDom: !!(iskxkEl || document.getElementById('kklxdm') || document.getElementById('searchBox') || nodataEl)
+      };
+      return { hidden: hidden, rawTabs: rawTabs, url: location.href, pageStatus: pageStatus };
+    });
+
+    var prevTabCount = templates.tabs.length;
+    var capRes = discovery.ingestDomMeta(meta, 'dom');
+    discovery.syncToTemplates(templates);
+    if (templates.tabs.length && prevTabCount !== templates.tabs.length) {
+      log('✓ 已识别选课页签 (' + templates.tabs.length + '个): ' + templates.tabs.map(function (t) {
+        return t.name + '(kklxdm=' + t.kklxdm + ')';
+      }).join(' / '), 'ok');
+    }
+    return {
+      ok: capRes.ok,
+      status: (meta && meta.pageStatus) || null
+    };
+  } catch (e) {
+    return { ok: false, status: null };
+  }
+}
+
+// 用 config 里 login.username/password 预填登录表单
+// 修复 Playwright page.evaluate 只接受单参数对象、等待 NWU body 显示与 RSA 公钥就绪
+async function autoFillLogin(page, isPubKeyReady) {
   var user = cfg.login && cfg.login.username;
   var pass = cfg.login && cfg.login.password;
   if (!user && !pass) return;
   try {
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 });
-    var filled = await page.evaluate(function (u, p) {
+    // NWU 登录页 body 初始 display:none，等 login.js ready 执行 $("body").show() 后 #yhm 才可见
+    try {
+      await page.waitForSelector('#yhm', { state: 'visible', timeout: 10000 });
+    } catch (e) {
+      // 可能会话未过期已直接进入选课页，无登录框则静默跳过
+      return;
+    }
+
+    var filled = await page.evaluate(function (creds) {
       function find(selectors) {
         for (var i = 0; i < selectors.length; i++) {
           var el = document.querySelector(selectors[i]);
@@ -180,35 +514,59 @@ async function autoFillLogin(page) {
         }
         return null;
       }
-      function setVal(el, v) {
+      function setVal(el, v, isPwd) {
+        try { el.focus(); } catch (e) {}
+        if (isPwd) { try { el.type = 'password'; } catch (e) {} }
         el.value = v;
-        try {
-          var evt = document.createEvent('HTMLEvents');
-          evt.initEvent('input', true, true);
-          el.dispatchEvent(evt);
-        } catch (e) {}
+        ['input', 'change'].forEach(function (evName) {
+          try {
+            var evt = document.createEvent('HTMLEvents');
+            evt.initEvent(evName, true, true);
+            el.dispatchEvent(evt);
+          } catch (e) {}
+        });
       }
-      var un = find(['#yhm', 'input[name*="yhm"]', 'input[placeholder*="用户名"]', 'input[placeholder*="账号"]']);
-      var pw = find(['#mm', 'input[type="password"]']);
-      if (u && un) setVal(un, u);
-      if (p && pw) setVal(pw, p);
-      return { user: !!(u && un), pass: !!(p && pw) };
-    }, user || '', pass || '');
+      var un = find(['#yhm', 'input[name="yhm"]', 'input[placeholder*="用户名"]', 'input[placeholder*="账号"]']);
+      var pw = find(['#mm', 'input.form-control[name="mm"]', 'input[type="password"]:not(#hidMm)']);
+      if (creds.u && un) setVal(un, creds.u, false);
+      if (creds.p && pw) setVal(pw, creds.p, true);
+      return { user: !!(creds.u && un), pass: !!(creds.p && pw) };
+    }, { u: String(user || ''), p: String(pass || '') });
     log('登录表单自动填充: 用户名' + (filled.user ? '✓' : '✗') + ' 密码' + (filled.pass ? '✓' : '✗'),
         filled.user && filled.pass ? 'ok' : 'warn');
+
+    // 等待正方 RSA 公钥接口 (/xtgl/login_getPublicKey.html) 返回并完成赋值
+    if (typeof isPubKeyReady === 'function') {
+      var waitEnd = Date.now() + 4000;
+      while (!isPubKeyReady() && Date.now() < waitEnd) {
+        await params.sleep(100);
+      }
+      await params.sleep(100);
+    }
+
     var hasCap = await page.evaluate(function () {
-      return !!document.querySelector('#yzm, input[name*="yzm"], input[placeholder*="验证码"]');
+      var el = document.querySelector('#yzm, input[name*="yzm"], input[placeholder*="验证码"]');
+      if (!el) return false;
+      var style = window.getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
     });
     if (hasCap) {
-      log('检测到验证码，请在浏览器里填验证码后点登录', 'warn');
+      log('检测到可见验证码，请在浏览器里填验证码后点登录', 'warn');
     } else if (filled.user && filled.pass) {
       var clicked = await page.evaluate(function () {
-        var el = document.querySelector('#dl, button:has-text("登录"), input[value*="登录"], a:has-text("登 录")');
+        var el = document.querySelector('#dl, input[value*="登录"]');
+        if (!el) {
+          var btns = document.querySelectorAll('button, a');
+          for (var i = 0; i < btns.length; i++) {
+            var txt = String(btns[i].textContent || '').replace(/\s+/g, '');
+            if (txt === '登录') { el = btns[i]; break; }
+          }
+        }
         if (!el) return false;
         el.click();
         return true;
       });
-      if (clicked) log('已自动点击登录按钮（若后续停在验证码页，补一下验证码即可）', 'info');
+      if (clicked) log('已自动点击登录按钮（若弹出验证码，手动补填即可）', 'info');
       else log('找不到登录按钮，请手动点登录', 'warn');
     }
   } catch (e) {
@@ -216,132 +574,582 @@ async function autoFillLogin(page) {
   }
 }
 
-// 登录后若页面没自动发查询请求，程序化点一次"查询"按钮逼出 PartDisplay
+// 登录后若页面没自动发查询请求（NWU autoSearch=false），只触发 #searchBox 选课查询，绝不误点顶部导航栏
 async function tryTriggerQuery(page) {
   try {
-    var found = await page.evaluate(function () {
-      var els = document.querySelectorAll('button, a, input[type=button], input[type=submit]');
-      for (var i = 0; i < els.length; i++) {
-        var el = els[i];
-        var txt = (el.textContent || el.value || '') + '';
-        if (txt.indexOf('查询') > -1) { el.click(); return true; }
+    var how = await page.evaluate(function () {
+      var sbBtn = document.querySelector('#searchBox button[name="query"], #searchBox [name="query"]');
+      if (sbBtn) { sbBtn.click(); return '#searchBox query按钮'; }
+      if (window.jQuery && window.jQuery('#searchBox').length) {
+        window.jQuery('#searchBox').trigger('searchResult');
+        return 'searchBox.searchResult事件';
       }
-      return false;
+      var qBtn = document.querySelector('button[name="query"]');
+      if (qBtn) { qBtn.click(); return 'button[name=query]'; }
+      return '';
     });
-    if (found) log('已尝试触发页面查询', 'info');
+    if (how) log('已触发选课列表查询 (' + how + ')', 'info');
   } catch (e) {}
+}
+
+// 启动浏览器：优先使用配置 channel 或 Playwright 内置 Chromium，缺失时自动回退系统 Chrome / Edge
+async function launchBrowser() {
+  var headless = !!cfg.headless;
+  var tries = [];
+  if (cfg.browserChannel) {
+    tries.push({ headless: headless, channel: cfg.browserChannel });
+  }
+  tries.push({ headless: headless });
+  if (cfg.browserChannel !== 'chrome') tries.push({ headless: headless, channel: 'chrome' });
+  if (cfg.browserChannel !== 'msedge') tries.push({ headless: headless, channel: 'msedge' });
+
+  var lastErr = null;
+  for (var i = 0; i < tries.length; i++) {
+    try {
+      var opt = tries[i];
+      var b = await getPlaywright().chromium.launch(opt);
+      log('已启动浏览器' + (opt.channel ? ' (' + opt.channel + ')' : ' (Playwright Chromium)'), 'info');
+      return b;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('无法启动浏览器');
 }
 
 /* ---------------------------- 登录与会话 ---------------------------- */
 
-async function ensureLogin() {
-  // 1) 已有模板 + 会话 → 先探测是否仍有效
+async function ensureLogin(loginOpts) {
+  loginOpts = loginOpts || {};
+  if (loginOpts.forceLogin) {
+    discovery.invalidateCache();
+    discovery.syncToTemplates(templates);
+    state.activeTabKey = '';
+    state.tabParams = {};
+    state.tabCooldown = {};
+    state.lastSwitchAt = 0;
+    state.discoveryReminded = false;
+    return doLogin({ forceLogin: true });
+  }
+  // 1) 已有模板缓存 + 会话 → 先做轻量有效性探测，失效时自动回退重新采集
   var savedTpl = loadJson(cfg.templatesFile || 'templates.json');
   if (savedTpl) {
-    if (savedTpl.ctx) templates.ctx = params.deepCopy(savedTpl.ctx);
-    if (savedTpl.query) templates.query = params.deepCopy(savedTpl.query);
-    if (savedTpl.submit) templates.submit = params.deepCopy(savedTpl.submit);
-    if (savedTpl.xkkz) templates.xkkz = savedTpl.xkkz;
+    discovery.ingestTemplates(savedTpl, 'template');
+    discovery.syncToTemplates(templates);
   }
-  if (templates.ctx && templates.query && loadState()) {
-    log('发现已保存模板与会话，探测会话有效性…', 'info');
+  if (loadState()) {
     var rc = await makeRequestContext();
     try {
-      await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html', params.fetchChoosedParams(templates));
-      log('✓ 会话有效，直接进入抢课循环', 'ok');
-      return rc;
+      if (discovery.hasUsableCache()) {
+        log('发现已保存模板缓存与会话，正在进行轻量有效性探测…', 'info');
+        var probeRes = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html', params.fetchChoosedParams(templates));
+        if (probeRes === 0 || probeRes === '0' || (probeRes && probeRes.flag === '0')) {
+          throw new Error('已保存模板探测返回失效状态');
+        }
+        if (!templates.tabs.length) {
+          await tryDiscoverRuntime(rc, 'cache_supplement');
+        }
+        log('✓ 会话与缓存有效，直接进入自动发现与轮询', 'ok');
+        return rc;
+      }
+      log('发现已保存会话，尝试直接自动发现选课页签与参数…', 'info');
+      var discRes = await tryDiscoverRuntime(rc, 'session_discover');
+      if (discRes && discRes.tabCount > 0) {
+        saveJson(cfg.templatesFile || 'templates.json', discovery.getSnapshot());
+        log('✓ 会话有效且页签自动发现成功，无需重新登录', 'ok');
+        return rc;
+      }
+      try { await rc.dispose(); } catch (e0) {}
     } catch (e) {
-      log(e instanceof SessionError ? '会话已过期，需要重新登录' : '会话复用探测失败: ' + e.message, 'warn');
+      if (!(e instanceof SessionError)) {
+        log('模板缓存轻量探测失败，尝试自动回退页面参数发现: ' + e.message, 'warn');
+        discovery.invalidateCache();
+        discovery.syncToTemplates(templates);
+        try {
+          var fallbackRes = await tryDiscoverRuntime(rc, 'probe_fallback');
+          if (fallbackRes && fallbackRes.tabCount > 0) {
+            saveJson(cfg.templatesFile || 'templates.json', discovery.getSnapshot());
+            log('✓ 缓存失效已自动回退页面重新采集成功', 'ok');
+            return rc;
+          }
+        } catch (eFallback) {
+          log('页面参数自动回退发现失败，转为浏览器登录采集: ' + eFallback.message, 'warn');
+        }
+      } else {
+        log('会话已过期，需要重新登录', 'warn');
+      }
       try { await rc.dispose(); } catch (e2) {}
     }
   }
-  return doLogin();
+  return doLogin({ forceLogin: false });
 }
 
-async function doLogin() {
+async function doLogin(loginOpts) {
+  loginOpts = loginOpts || {};
+  var targetIndexUrl = cfg.base + cfg.indexPath + '?gnmkdm=' + cfg.gnmkdm + '&layout=default';
   log('== 需要登录 ==', 'info');
-  log('即将弹出浏览器打开选课页。', 'info');
+  log('即将弹出浏览器打开选课页（注意：重新登录可能会使本机 Chrome 中的同一账号下线）。', 'info');
   if (cfg.login && cfg.login.username) {
     log('已配置账号 ' + cfg.login.username + '，将自动填充登录表单。', 'info');
   } else {
-    log('未配置账号（config.json 的 login），请手动登录。', 'info');
+    log('未配置账号（config.json 的 login），请在弹出窗口手动登录。', 'info');
   }
-  log('若登录页有验证码，请在浏览器里补上并点登录。', 'info');
-  log('登录后页面会自动发初始化请求，脚本在后台采集请求参数。', 'info');
-  log('检测到模板就绪后，本工具自动进入抢课循环。', 'info');
+  log('登录后脚本会自动跳转至「自主选课」页并采集页签与隐藏参数模板。', 'info');
 
-  var browser = await playwright.chromium.launch({ headless: !!cfg.headless });
-  var st = loadState();
-  var context = await browser.newContext(st && st.cookies && st.cookies.length ? { storageState: cfg.stateFile || 'state.json' } : {});
+  var browser = await launchBrowser();
+  var st = loginOpts.forceLogin ? null : loadState();
+  var statePath = path.join(__dirname, cfg.stateFile || 'state.json');
+  var context = await browser.newContext(st && st.cookies && st.cookies.length ? { storageState: statePath } : {});
   var page = await context.newPage();
   attachCapture(page);
+  var pubKeyLoaded = false;
+  page.on('response', function (res) {
+    try {
+      if (/login_getPublicKey/i.test(res.url()) && res.status() === 200) pubKeyLoaded = true;
+    } catch (e) {}
+  });
   try {
-    await page.goto(cfg.base + cfg.indexPath + '?gnmkdm=' + cfg.gnmkdm + '&layout=default', { timeout: 60000 });
+    await page.goto(targetIndexUrl, { timeout: 60000 });
   } catch (e) {
-    log('打开选课页异常（可能网络/会话问题，请在浏览器里处理并刷新）: ' + e.message, 'warn');
+    log('打开选课页异常（请在浏览器里处理并刷新）: ' + e.message, 'warn');
   }
-  await autoFillLogin(page);
+  await autoFillLogin(page, function () { return pubKeyLoaded; });
 
   var deadline = Date.now() + (cfg.loginTimeoutMin || 5) * 60000;
   var triggered = 0;
+  var jumpedToXsxk = false;
+  var stateSavedOnce = false;
+  var deadlineExtended = false;
+  var lastNotOpenLog = 0;
+  var lastRefreshAt = Date.now();
+  var refreshSec = Math.max(3, parseInt(cfg.waitOpenRefreshSec, 10) || 5);
+
   while (Date.now() < deadline) {
-    if (templates.ctx && templates.query) break;
-    if (templates.ctx && !templates.query && triggered < 3) {
-      await tryTriggerQuery(page);
-      triggered++;
+    var curUrl = '';
+    try { curUrl = page.url(); } catch (e) {}
+
+    // NWU 登录成功后通常先跳 /xtgl/index_initMenu.html，自动帮跳到自主选课页
+    if (!jumpedToXsxk && /index_initMenu\.html/i.test(curUrl)) {
+      jumpedToXsxk = true;
+      log('检测到已登录成功，自动跳转至自主选课页…', 'info');
+      try { await page.goto(targetIndexUrl, { timeout: 60000 }); }
+      catch (e) { log('自动跳转选课页失败，请手动点进「自主选课」: ' + e.message, 'warn'); }
+    }
+
+    if ((templates.pageParams && templates.tabs.length) || (templates.ctx && templates.query)) {
+      if (!templates.pageParams || !templates.tabs.length) {
+        await capturePageMeta(page);
+      }
+      if (templates.pageParams && (templates.tabs.length || (templates.ctx && templates.query))) break;
+    } else if (/zzxkyzb_cxZzxkYzbIndex/i.test(curUrl) && !/login_slogin/i.test(curUrl)) {
+      var cap = await capturePageMeta(page);
+      if (cap && cap.status && cap.status.isXsxkDom) {
+        if (!stateSavedOnce) {
+          await context.storageState({ path: statePath });
+          stateSavedOnce = true;
+          log('✓ 已登录进入选课页，会话已提前保存至 ' + (cfg.stateFile || 'state.json'), 'ok');
+        }
+        if (!deadlineExtended) {
+          deadline = Date.now() + Math.max(cfg.loginTimeoutMin || 5, cfg.waitOpenMin || 30) * 60000;
+          deadlineExtended = true;
+        }
+        var notOpen = cap.status.iskxk === '0' || (!templates.ctx && !templates.query && (
+          cap.status.isinxksj === '0' || /不属于选课|不可选课|未开放|不在选课/.test(cap.status.nodata || '')
+        ));
+        if (notOpen) {
+          if (Date.now() - lastNotOpenLog >= 15000) {
+            lastNotOpenLog = Date.now();
+            log('[蹲守开选] 教务系统当前提示: 「' + (cap.status.nodata || '当前不在选课时间(iskxk=0)') + '」—— 每 ' +
+                refreshSec + 's 自动刷新蹲守，选课一开放将自动采集并开抢', 'warn');
+          }
+          if (Date.now() - lastRefreshAt >= refreshSec * 1000) {
+            lastRefreshAt = Date.now();
+            triggered = 0;
+            try { await page.goto(targetIndexUrl, { timeout: 30000 }); } catch (e) {}
+          }
+        } else if (!templates.query && triggered < 4) {
+          await tryTriggerQuery(page);
+          triggered++;
+        }
+      }
     }
     await params.sleep(1000);
   }
 
-  if (!templates.ctx || !templates.query) {
-    log('超时未检测到模板：请确认已登录并进入选课页、页面能正常加载选课数据。', 'err');
+  if (!templates.pageParams || (!templates.tabs.length && (!templates.ctx || !templates.query))) {
+    log('超时未检测到可用页签或运行参数：请确认已登录并进入自主选课页、当前处于选课开放时段。', 'err');
     await browser.close();
-    process.exit(1);
+    throw new Error('登录采集超时：未发现可用选课页签或运行参数');
   }
-  log('模板已就绪，保存会话…', 'ok');
-  await context.storageState({ path: cfg.stateFile || 'state.json' });
-  saveJson(cfg.templatesFile || 'templates.json', templates);
+  if (!templates.pageParams || !templates.tabs.length) {
+    await capturePageMeta(page);
+  }
+
+  log('自动发现参数已就绪，保存会话与脱敏缓存…', 'ok');
+  await context.storageState({ path: statePath });
+  saveJson(cfg.templatesFile || 'templates.json', discovery.getSnapshot());
   var rc = await makeRequestContext();
   await browser.close();
-  log('会话已保存（' + (cfg.stateFile || 'state.json') + '）。下次运行可跳过登录直接复用。', 'ok');
+  log('会话已保存（' + (cfg.stateFile || 'state.json') + '）。下次运行将自动探测缓存并在失效时自动重采。', 'ok');
   return rc;
+}
+
+/* ---------------------------- 服务端页签切换 ---------------------------- */
+
+// 切到目标页签对应的服务端页签，并解析该页签的隐藏域（rwlx/rlkz/rlzlkz/xklc 等）
+async function ensureServerTab(rc, tabOrKklxdm) {
+  var tab = params.resolveTab(templates, tabOrKklxdm);
+  if (!tab && tabOrKklxdm && typeof tabOrKklxdm === 'object') {
+    tab = tabOrKklxdm;
+  }
+  if (!tab) return state.tabParams || {};
+  if (tab.requiresSwitch === false) {
+    return discovery.getTabParams(tab.key) || state.tabParams || {};
+  }
+  if (state.activeTabKey === tab.key) {
+    var cachedTp = discovery.getTabParams(tab.key);
+    if (Object.keys(cachedTp).length) state.tabParams = cachedTp;
+    return state.tabParams || {};
+  }
+
+  // 正方 9.0 页签切换有 5 秒服务端/前端冷却限制
+  if (state.lastSwitchAt) {
+    var wait = 5200 - (now() - state.lastSwitchAt);
+    if (wait > 0) await sleep(wait);
+  }
+
+  log('[页签] 切换服务端页签 → ' + tab.name + ' (kklxdm=' + tab.kklxdm + ', xkkz_id=' + String(tab.xkkz_id || '').slice(0, 8) + '…)', 'info');
+  var p = params.buildDisplayParams(templates, tab);
+  var html;
+  try {
+    html = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbDisplay.html', p, { expectHtml: true });
+  } finally {
+    state.lastSwitchAt = now();
+  }
+  state.activeTabKey = tab.key;
+  templates.xkkz = tab.xkkz_id;
+
+  var parsed = params.parseHiddenInputs(html);
+  if (Object.keys(parsed).length) {
+    discovery.setTabParams(tab.key, parsed);
+    discovery.syncToTemplates(templates);
+    state.tabParams = discovery.getTabParams(tab.key);
+    log('[页签] 已同步该页签参数: rwlx=' + (state.tabParams.rwlx || '?') + ' xklc=' + (state.tabParams.xklc || '?') +
+        ' rlkz=' + (state.tabParams.rlkz || '?') + ' rlzlkz=' + (state.tabParams.rlzlkz || '?') + ' cdrlkz=' + (state.tabParams.cdrlkz || '?'), 'dim');
+  } else {
+    state.tabParams = discovery.getTabParams(tab.key);
+  }
+  return state.tabParams;
+}
+
+function isTabInCooldown(tab) {
+  if (!tab || !tab.key) return false;
+  var until = state.tabCooldown[tab.key];
+  return !!(until && now() < until);
+}
+
+function markTabCooldown(tab, ms) {
+  if (!tab || !tab.key) return;
+  state.tabCooldown[tab.key] = now() + (ms || 15000);
+}
+
+function formatTabTag(tab) {
+  if (!tab) return '类别=' + (state.kklxdm || '自动');
+  return (tab.name ? tab.name + '(kklxdm=' + tab.kklxdm + ')' : ('kklxdm=' + tab.kklxdm));
 }
 
 /* ---------------------------- 抢课循环 ---------------------------- */
 
-function canAttempt(course) {
-  var kch = String(course.kch || course.kch_id);
-  if (state.claim[kch]) return false;
+function getRuleCooldownKey(rule, course) {
+  var kch = getCourseKey(course);
+  var rid = rule && rule.id ? String(rule.id) : '';
+  return (rid && kch) ? (rid + '::' + kch) : '';
+}
+
+function canAttempt(course, rule) {
+  var kch = getCourseKey(course);
+  if (!kch) return false;
+  if (state.claim[kch] || state.manualHold[kch] || state.selecting[kch]) return false;
   var cd = state.cooldown[kch];
-  if (cd && Date.now() < cd) return false;
+  if (cd && now() < cd) return false;
+  if (rule) {
+    var rKey = getRuleCooldownKey(rule, course);
+    var rcd = rKey ? state.ruleCooldown[rKey] : 0;
+    if (rcd && now() < rcd) return false;
+  }
   return true;
 }
 
 function markCooldown(course, ms) {
-  var kch = String(course.kch || course.kch_id);
-  state.cooldown[kch] = Date.now() + ms;
+  var kch = getCourseKey(course);
+  if (!kch) return;
+  state.cooldown[kch] = now() + ms;
 }
 
-async function doQuery(rc) {
-  var p = params.buildQueryParams(templates, state.kklxdm);
-  var res = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', p);
-  return (res && res.tmpList) || [];
+function markRuleCooldown(rule, course, ms) {
+  var rKey = getRuleCooldownKey(rule, course);
+  if (!rKey) return;
+  state.ruleCooldown[rKey] = now() + ms;
+}
+
+// 分页查询单个页签的全部课程（突破原版只拉前 50 门的限制）
+async function doQueryForTab(rc, tab, tabParams) {
+  var all = [];
+  var seen = {};
+  var kklxArg = tab || state.kklxdm || '10';
+  var tp = tabParams || state.tabParams || {};
+  for (var pg = 0; pg < state.maxPages; pg++) {
+    var ks = pg * state.pageSize + 1;
+    var js = (pg + 1) * state.pageSize;
+    var p = params.buildQueryParams(templates, kklxArg, ks, js, tp);
+    var res = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbPartDisplay.html', p);
+    if (res === 0 || res === '0' || (res && res.flag === '0')) {
+      throw new Error('列表接口拒绝访问: ' + (res && res.msg ? res.msg : String(res)));
+    }
+    var list = (res && res.tmpList) || [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var key = item.jxb_id || ((item.kch_id || item.kch || '') + '|' + (item.jxbmc || i));
+      if (!seen[key]) {
+        seen[key] = true;
+        all.push(item);
+      }
+    }
+    if (list.length < state.pageSize) break;
+    await sleep(150);
+  }
+  return all;
+}
+
+async function doQuery(rc, tabOpt) {
+  var tab = tabOpt || null;
+  if (!tab) {
+    var cands = discovery.getCandidateTabs(cfg.kklxdm);
+    if (!cands.length) {
+      await tryDiscoverRuntime(rc, 'do_query');
+      cands = discovery.getCandidateTabs(cfg.kklxdm);
+    }
+    tab = cands[0] || null;
+  }
+  var tp = tab ? await ensureServerTab(rc, tab) : (state.tabParams || {});
+  return await doQueryForTab(rc, tab, tp);
+}
+
+function buildJxbNameMap(list) {
+  var jxbNameMap = {};
+  for (var m = 0; m < list.length; m++) {
+    if (list[m].jxb_id && list[m].jxbmc) {
+      jxbNameMap[String(list[m].jxb_id).toUpperCase()] = list[m].jxbmc;
+    }
+  }
+  return jxbNameMap;
+}
+
+function formatDetailBrief(d) {
+  var teachers = matchLib.parseTeachers(d && (d.jsxx || d.jsxm || ''));
+  var tStr = teachers.length ? teachers.join('/') : '未知教师';
+  var seq = matchLib.extractClassSeq(d && d.jxbmc);
+  var clsStr = seq ? (seq.length < 2 ? '0' + seq : seq) + '班' : (d && d.jxbmc ? d.jxbmc : '未知班');
+  var seatInfo = computeSeat(d);
+  var seatStr = seatInfo.known ? ('余' + seatInfo.seat + '(' + seatInfo.used + '/' + seatInfo.cap + ')') : '余量未知';
+  var timeStr = d && d.sksj ? String(d.sksj).replace(/<br\s*\/?>/gi, ' ') : '';
+  return clsStr + ' ' + tStr + ' ' + seatStr + (timeStr ? ' @ ' + timeStr : '');
+}
+
+async function queryCandidateTabs(rc, allowRediscover) {
+  var candidateTabs = discovery.getCandidateTabs(cfg.kklxdm);
+  if (!candidateTabs.length) {
+    await tryDiscoverRuntime(rc, 'no_tabs');
+    candidateTabs = discovery.getCandidateTabs(cfg.kklxdm);
+    if (!candidateTabs.length) {
+      log('[自动发现] 当前尚未发现可用选课页签，将按刷新周期继续检查…', 'warn');
+      return { buckets: [], noTabs: true };
+    }
+  }
+
+  var buckets = [];
+  var failedTabs = [];
+  var skippedCooldownCount = 0;
+  for (var ti = 0; ti < candidateTabs.length; ti++) {
+    var tab = candidateTabs[ti];
+    if (isTabInCooldown(tab)) {
+      skippedCooldownCount++;
+      continue;
+    }
+    try {
+      var tp = await ensureServerTab(rc, tab);
+      var list = await doQueryForTab(rc, tab, tp);
+      log('[查询] ' + formatTabTag(tab) + ' 返回 ' + list.length + ' 条教学班记录', 'info');
+      buckets.push({
+        tab: tab,
+        tabParams: tp,
+        list: list,
+        jxbNameMap: buildJxbNameMap(list)
+      });
+    } catch (tabErr) {
+      if (tabErr instanceof SessionError) throw tabErr;
+      failedTabs.push({ tab: tab, err: tabErr });
+      markTabCooldown(tab, 15000);
+      log('[页签冷却] ' + formatTabTag(tab) + ' 切换或查询失败，当前页签冷却 15s（不阻塞其他页签）: ' + tabErr.message, 'warn');
+    }
+  }
+
+  // 若全部非冷却页签均失败且具备页面重采能力，自动失效旧缓存并回退页面重新发现一次
+  var canRediscover = allowRediscover !== false && (discoverOverride || (rc && typeof rc.get === 'function'));
+  if (!buckets.length && failedTabs.length > 0 && failedTabs.length === (candidateTabs.length - skippedCooldownCount) && canRediscover) {
+    log('[自动发现] 缓存页签查询全部失败，自动失效旧缓存并回退页面重新采集…', 'warn');
+    discovery.invalidateCache();
+    discovery.syncToTemplates(templates);
+    state.activeTabKey = '';
+    state.tabParams = {};
+    state.tabCooldown = {};
+    state.discoveryReminded = false;
+    var reDisc = await tryDiscoverRuntime(rc, 'all_tabs_failed');
+    if (reDisc && reDisc.tabCount > 0) {
+      return await queryCandidateTabs(rc, false);
+    }
+  }
+
+  if (buckets.length > 0 && !state.discoveryReminded) {
+    state.discoveryReminded = true;
+    log('[自动发现完成] 已就绪候选页签 ' + buckets.length + ' 个(' +
+        buckets.map(function (b) { return formatTabTag(b.tab); }).join(' / ') + ')，运行参数已自动同步', 'ok');
+  }
+
+  return { buckets: buckets, noTabs: false };
+}
+
+function hasPriorityTie(allMatched, targetCand) {
+  var count = 0;
+  for (var i = 0; i < allMatched.length; i++) {
+    if (matchLib.compareCandidatePriority(allMatched[i], targetCand) === 0) {
+      count++;
+      if (count > 1) return true;
+    }
+  }
+  return false;
 }
 
 async function scanOnce(rc) {
   if (state.querying) return [];
   state.querying = true;
   try {
-    var list = await doQuery(rc);
-    log('[查询] 返回 ' + list.length + ' 门课', 'info');
-    var hits = list.filter(function (c) { return matchLib.matchTarget(state.targets, c, state.njdm); });
-    if (hits.length) {
-      log('[命中] ' + hits.map(function (c) { return '[' + c.kch + ']' + c.kcmc; }).join(' / '), 'hit');
-      for (var i = 0; i < hits.length; i++) {
-        if (!state.dryRun) await maybeAutoSelect(rc, hits[i]);
+    var qRes = await queryCandidateTabs(rc, true);
+    var buckets = qRes.buckets || [];
+    if (!buckets.length) return [];
+
+    var roundCtx = createRoundContext();
+    var detailCache = roundCtx.detailCache;
+    var choosedCache = null;
+    var allHits = [];
+    var matchedTotal = 0;
+    var unclaimedAfter = 0;
+
+    for (var ri = 0; ri < state.rules.length; ri++) {
+      var rule = state.rules[ri];
+      var courseGroups = [];
+      var groupIndexByKey = {};
+
+      for (var bi = 0; bi < buckets.length; bi++) {
+        var bucket = buckets[bi];
+        var list = bucket.list;
+        var seenInBucket = {};
+        for (var ci = 0; ci < list.length; ci++) {
+          var c = list[ci];
+          if (!matchLib.matchCourse(rule, c)) continue;
+          var dedupKey = String(c.kch_id || c.kch || ('row_' + ci));
+          if (seenInBucket[dedupKey]) continue;
+          seenInBucket[dedupKey] = true;
+
+          var courseKey = getCourseKey(c) || dedupKey;
+          var gIdx = groupIndexByKey[courseKey];
+          if (gIdx === undefined) {
+            gIdx = courseGroups.length;
+            groupIndexByKey[courseKey] = gIdx;
+            courseGroups.push({
+              courseKey: courseKey,
+              course: c,
+              entries: []
+            });
+          }
+          courseGroups[gIdx].entries.push({ bucket: bucket, course: c });
+        }
+      }
+
+      if (!courseGroups.length) continue;
+      matchedTotal += courseGroups.length;
+
+      for (var ai = 0; ai < courseGroups.length; ai++) {
+        allHits.push(courseGroups[ai].course);
+      }
+
+      if (!isSubmitArmed()) {
+        log('[命中课程] ' + courseGroups.map(function (g) {
+          var tabsDesc = g.entries.map(function (e) { return formatTabTag(e.bucket.tab); }).join('+');
+          return '[' + (g.course.kch || g.course.kch_id) + ']' + g.course.kcmc + '(' + tabsDesc + ')';
+        }).join(' / ') + '  ← 规则: ' + matchLib.describeRule(rule), 'hit');
+        if (matchLib.isFuzzyRule(rule) && courseGroups.length > 1) {
+          log('[模糊命中告警] 规则(' + matchLib.describeRule(rule) + ') 同时命中 ' + courseGroups.length +
+              ' 门课程（干跑仅输出详情，实跑将暂停防随机提交）', 'warn');
+        }
+        for (var di = 0; di < courseGroups.length; di++) {
+          var gDry = courseGroups[di];
+          for (var ei = 0; ei < gDry.entries.length; ei++) {
+            var enDry = gDry.entries[ei];
+            await dryRunInspect(rc, enDry.course, rule, enDry.bucket.jxbNameMap, detailCache, roundCtx, enDry.bucket.tab, enDry.bucket.tabParams);
+          }
+        }
+        continue;
+      }
+
+      var pendingGroups = courseGroups.filter(function (g) {
+        return !state.claim[g.courseKey];
+      });
+
+      // 决策 4-A：模糊规则同时命中多门不同课程，无法唯一定位 → 输出脱敏候选摘要并进入规则冷却，禁止随机提交
+      if (matchLib.isFuzzyRule(rule) && courseGroups.length > 1) {
+        if (pendingGroups.length) {
+          var courseSummary = courseGroups.map(function (g) {
+            var tabsStr = g.entries.map(function (e) { return formatTabTag(e.bucket.tab); }).join('+');
+            return '[' + (g.course.kch || g.course.kch_id) + '] ' + (g.course.kcmc || '') + ' (' + tabsStr + ')';
+          }).join(' ; ');
+          log('[模糊命中暂停] 规则(' + matchLib.describeRule(rule) + ') 模糊匹配到 ' + courseGroups.length +
+              ' 门课程，无法唯一定位，已暂停提交并进入冷却: ' + courseSummary, 'warn');
+          for (var fi = 0; fi < pendingGroups.length; fi++) {
+            markRuleCooldown(rule, pendingGroups[fi].course, 60000);
+          }
+        }
+        unclaimedAfter += pendingGroups.length;
+        continue;
+      }
+
+      if (pendingGroups.length) {
+        log('[命中课程] ' + pendingGroups.map(function (g) {
+          var tabsDesc = g.entries.map(function (e) { return formatTabTag(e.bucket.tab); }).join('+');
+          return '[' + (g.course.kch || g.course.kch_id) + ']' + g.course.kcmc + '(' + tabsDesc + ')';
+        }).join(' / ') + '  ← 规则: ' + matchLib.describeRule(rule), 'hit');
+        for (var hi = 0; hi < pendingGroups.length; hi++) {
+          choosedCache = await maybeAutoSelectGroup(rc, pendingGroups[hi], rule, detailCache, choosedCache, roundCtx);
+        }
+      }
+
+      for (var ui = 0; ui < courseGroups.length; ui++) {
+        if (!state.claim[courseGroups[ui].courseKey]) unclaimedAfter++;
       }
     }
-    return hits;
+
+    if (isSubmitArmed()) {
+      if (matchedTotal > 0 && unclaimedAfter === 0) {
+        if (!state.allDoneReminded) {
+          state.allDoneReminded = true;
+          log('[完成提醒] 自动提交完成：当前已命中的目标课程均已完成选课，保留持续监控（如需结束请手动关闭程序）', 'ok');
+        }
+      } else if (unclaimedAfter > 0) {
+        state.allDoneReminded = false;
+      }
+    }
+
+    return allHits;
   } catch (e) {
     if (e instanceof SessionError) throw e;
     log('[查询] 失败: ' + e.message, 'err');
@@ -351,123 +1159,380 @@ async function scanOnce(rc) {
   }
 }
 
-async function maybeAutoSelect(rc, course) {
-  var kch = String(course.kch || course.kch_id);
-  if (!canAttempt(course)) return;
-  var desc = '[' + kch + '] ' + course.kcmc;
-  // 已选检测：目标已在已选课表中 → 明确提示并标记完成，不再反复抢
+// 增强干跑：不提交选课，拉取该课程下全部老师的教学班并标注哪些命中了你的教师/班号/时间筛选
+async function dryRunInspect(rc, course, rule, jxbNameMap, detailCache, roundCtx, tab, tabParams) {
+  var desc = '[' + (course.kch || course.kch_id) + '] ' + course.kcmc;
   try {
-    var choosed = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html', params.fetchChoosedParams(templates));
-    var already = Array.isArray(choosed) && choosed.some(function (c) {
-      return String(c.kch || '') === String(course.kch || '') || String(c.kch_id || '') === String(course.kch_id || '');
-    });
-    if (already) {
-      log('[已选] ' + desc + ' 已在你的已选课表中，无需重复抢，标记完成', 'ok');
-      notify('已选课程', course.kcmc + ' 已在已选课表中');
-      state.claim[kch] = true;
-      state.cooldown[kch] = 0;
-      return;
+    var details = await fetchJxbList(rc, course, jxbNameMap, detailCache, roundCtx, tab, tabParams);
+    var matched = matchLib.filterDetails(rule, details);
+    var matchedSet = new Set(matched);
+
+    log('[干跑详情✓] ' + desc + ' 共 ' + details.length + ' 个教学班，命中筛选 ' + matched.length + ' 个（dryRun=true 不提交）：', matched.length ? 'ok' : 'warn');
+    for (var j = 0; j < details.length; j++) {
+      var d = details[j];
+      var hit = matchedSet.has(d);
+      var tok = (d && d.do_jxb_id && String(d.do_jxb_id).trim()) ? ('已带凭据(长' + String(d.do_jxb_id).length + ')') : '缺少提交凭据';
+      var seatHint = (hit && state.checkSeat && !computeSeat(d).known) ? ' | 提示: 无法确认最低余量(实跑将继续尝试)' : '';
+      log('   ' + (hit ? '★ 命中' : '  跳过') + ' | ' + formatDetailBrief(d) + ' | ' + tok +
+          (d.jxb_id ? (' | jxb=' + d.jxb_id) : '') + seatHint, hit ? 'ok' : 'dim');
     }
   } catch (e) {
     if (e instanceof SessionError) throw e;
-    log('[已选检测] 查询已选课失败（忽略，继续尝试）: ' + e.message, 'warn');
-  }
-  state.claim[kch] = true; // 防并发重复进入
-  try {
-    await selectFlow(rc, course);
-  } catch (e) {
-    if (e instanceof SessionError) throw e;
-    log('[选课] ' + desc + ' 流程异常: ' + e.message, 'err');
-    markCooldown(course, 15000);
-    state.claim[kch] = false;
+    log('[干跑详情✗] ' + desc + ' → ' + e.message, 'warn');
   }
 }
 
-async function fetchJxb(rc, course) {
-  var p = params.fetchJxbParams(templates, course, state.kklxdm);
+async function maybeAutoSelectGroup(rc, group, rule, detailCache, choosedCache, roundCtx) {
+  if (!isSubmitArmed()) return choosedCache;
+  var course = group.course;
+  var kch = group.courseKey || getCourseKey(course);
+  if (!canAttempt(course, rule)) return choosedCache;
+  var desc = '[' + kch + '] ' + course.kcmc;
+  state.selecting[kch] = true; // 处理中锁，与完成标志 state.claim 彻底分离
+  try {
+    // 已选检测：目标已在已选课表中 → 明确提示并标记完成，不再反复抢
+    try {
+      if (choosedCache == null) {
+        choosedCache = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html', params.fetchChoosedParams(templates));
+      }
+      var already = Array.isArray(choosedCache) && choosedCache.some(function (c) {
+        return isSameCourse(c, course);
+      });
+      if (already) {
+        log('[已选] ' + desc + ' 已在你的已选课表中，无需重复抢，标记完成', 'ok');
+        notify('已选课程', course.kcmc + ' 已在已选课表中');
+        state.claim[kch] = true;
+        state.cooldown[kch] = 0;
+        return choosedCache;
+      }
+    } catch (e) {
+      if (e instanceof SessionError) throw e;
+      log('[已选检测] 查询已选课失败（忽略，继续尝试）: ' + e.message, 'warn');
+    }
+
+    try {
+      await selectFlowGroup(rc, group, rule, detailCache, roundCtx);
+    } catch (e) {
+      if (e instanceof SessionError) throw e;
+      log('[选课] ' + desc + ' 流程异常: ' + e.message, 'err');
+      markCooldown(course, 15000);
+    }
+    return choosedCache;
+  } finally {
+    state.selecting[kch] = false;
+  }
+}
+
+async function maybeAutoSelect(rc, course, rule, jxbNameMap, detailCache, choosedCache, roundCtx, tab, tabParams) {
+  var singleGroup = {
+    courseKey: getCourseKey(course),
+    course: course,
+    entries: [{
+      course: course,
+      bucket: { tab: tab || null, tabParams: tabParams || state.tabParams, jxbNameMap: jxbNameMap || {} }
+    }]
+  };
+  return await maybeAutoSelectGroup(rc, singleGroup, rule, detailCache, choosedCache, roundCtx);
+}
+
+// 拉取该课程下的全部教学班详情，并补齐来自列表的 jxbmc
+async function fetchJxbList(rc, course, jxbNameMap, detailCache, roundCtx, tab, tabParams) {
+  var tabScope = (tab && (tab.key || tab.kklxdm)) ? String(tab.key || tab.kklxdm) : (state.kklxdm || 'default');
+  var cacheKey = tabScope + '::' + String(course.kch_id || course.kch || '');
+  if (detailCache && cacheKey && detailCache[cacheKey]) return detailCache[cacheKey];
+
+  var p = params.fetchJxbParams(templates, course, tab || state.kklxdm, tabParams || state.tabParams);
   var res = await apiPost(rc, '/xsxk/zzxkyzbjk_cxJxbWithKchZzxkYzb.html', p);
-  // 服务端对"无可用可选教学班"返回 "0"（字符串）或空数组
-  if (res === '0' || res === 0) throw new NoClassError('教学班详情返回"0"：该课当前无可用可选教学班');
+  // 服务端对"无可用可选教学班"或校验不通过返回 "0" 或空数组
+  if (res === '0' || res === 0) throw new NoClassError('教学班详情返回"0"：该课当前无可用可选教学班或参数未对齐');
   var arr = Array.isArray(res) ? res : [];
   if (!arr.length) throw new NoClassError('教学班详情为空：该课当前无可用可选教学班');
+
   for (var i = 0; i < arr.length; i++) {
-    if (course.jxb_id && String(arr[i].jxb_id).toUpperCase() === String(course.jxb_id).toUpperCase()) return arr[i];
+    var jid = String(arr[i].jxb_id || '').toUpperCase();
+    if (!arr[i].jxbmc && jxbNameMap && jid && jxbNameMap[jid]) {
+      arr[i].jxbmc = jxbNameMap[jid];
+    }
+    var cred = arr[i] && arr[i].do_jxb_id ? String(arr[i].do_jxb_id).trim() : '';
+    if (cred && roundCtx && roundCtx.freshDetails) {
+      roundCtx.freshDetails.set(arr[i], { roundId: roundCtx.id, cred: cred });
+    }
   }
-  return arr[0];
+  if (detailCache && cacheKey) detailCache[cacheKey] = arr;
+  return arr;
 }
 
-async function submitSelect(rc, course, detail) {
-  var p = params.buildSubmitParams(templates, course, detail, state.kklxdm);
+async function submitSelect(rc, course, detail, roundCtx, tab, tabParams) {
+  if (!isSubmitArmed()) {
+    throw new Error('当前未武装实跑模式(dryRun=true或已停止)，禁止提交选课请求');
+  }
+  var kchKey = getCourseKey(course);
+  if (!kchKey) {
+    throw new Error('拒绝提交：目标课程缺少有效标识');
+  }
+  if (state.claim[kchKey]) {
+    throw new Error('拒绝提交：目标课程已完成选课');
+  }
+  if (state.manualHold[kchKey]) {
+    throw new Error('拒绝提交：目标课程处于人工核对暂停状态');
+  }
+  var cd = state.cooldown[kchKey];
+  if (cd && now() < cd) {
+    throw new Error('拒绝提交：目标课程处于课程冷却期');
+  }
+  var cred = detail && detail.do_jxb_id ? String(detail.do_jxb_id).trim() : '';
+  if (!cred) {
+    throw new Error('拒绝提交：缺少当前轮次有效提交凭据');
+  }
+  var freshRec = roundCtx && roundCtx.freshDetails ? roundCtx.freshDetails.get(detail) : null;
+  if (!freshRec || freshRec.roundId !== roundCtx.id || freshRec.cred !== cred) {
+    throw new Error('拒绝提交：提交凭据非当前轮次详情响应最新获取');
+  }
+  var effectiveTabParams = tabParams || state.tabParams;
+  if (tab && tab.requiresSwitch !== false && state.activeTabKey !== tab.key) {
+    effectiveTabParams = await ensureServerTab(rc, tab);
+    if (!isSubmitArmed()) {
+      throw new Error('提交前页签重验后已退出实跑武装状态，中止提交');
+    }
+  }
+  var p = params.buildSubmitParams(templates, course, detail, tab || state.kklxdm, effectiveTabParams);
   return await apiPost(rc, '/xsxk/zzxkyzbjk_xkBcZyZzxkYzb.html', p);
 }
 
-async function selectFlow(rc, course) {
-  var kchKey = String(course.kch || course.kch_id);
-  var desc = '[' + (course.kch || course.kch_id) + '] ' + course.kcmc;
-  log('[选课] 开始处理: ' + desc, 'info');
+async function selectFlowGroup(rc, group, rule, detailCache, roundCtx) {
+  if (!roundCtx) roundCtx = createRoundContext();
+  var course = group.course;
+  var kchKey = group.courseKey || getCourseKey(course);
+  var desc = '[' + kchKey + '] ' + course.kcmc;
 
-  var detail;
-  try {
-    detail = await fetchJxb(rc, course);
-  } catch (e) {
-    if (e instanceof SessionError) throw e;
-    if (e instanceof NoClassError) {
-      log('[选课] ' + desc + '：' + e.message + '（名额满/限选/批次原因，已降频到 60s 自动重试）', 'warn');
-      state.claim[kchKey] = false;
-      markCooldown(course, 60000);
-      return;
+  var allDetails = [];
+  var combinedMatched = [];
+  var lastNoClassErr = null;
+  var successEntries = 0;
+
+  for (var ei = 0; ei < group.entries.length; ei++) {
+    var entry = group.entries[ei];
+    var tab = entry.bucket && entry.bucket.tab ? entry.bucket.tab : null;
+    var tp = entry.bucket && entry.bucket.tabParams ? entry.bucket.tabParams : state.tabParams;
+    var jxbNameMap = entry.bucket && entry.bucket.jxbNameMap ? entry.bucket.jxbNameMap : {};
+    try {
+      var details = await fetchJxbList(rc, entry.course, jxbNameMap, detailCache, roundCtx, tab, tp);
+      successEntries++;
+      for (var dIdx = 0; dIdx < details.length; dIdx++) allDetails.push(details[dIdx]);
+      var ranked = matchLib.rankDetails(rule, details, tab);
+      for (var rIdx = 0; rIdx < ranked.length; rIdx++) {
+        ranked[rIdx].course = entry.course;
+        ranked[rIdx].bucket = entry.bucket;
+        combinedMatched.push(ranked[rIdx]);
+      }
+    } catch (e) {
+      if (e instanceof SessionError) throw e;
+      if (e instanceof NoClassError) {
+        lastNoClassErr = e;
+        continue;
+      }
+      throw e;
     }
-    throw e;
   }
-  if (!detail.do_jxb_id) {
-    log('[选课] 详情无 do_jxb_id: ' + desc, 'warn');
-    state.claim[kchKey] = false;
-    markCooldown(course, 15000);
+
+  if (successEntries === 0 && lastNoClassErr) {
+    log('[选课] ' + desc + '：' + lastNoClassErr.message + '（降频 60s 后重试）', 'warn');
+    markCooldown(course, 60000);
     return;
   }
 
-  log('[选课] 拿到加密ID，提交: ' + desc + ' @ ' + (detail.sksj || '') + ' ' + (detail.jxdd || ''), 'info');
-  var res = await submitSelect(rc, course, detail);
-  await handleSubmitResult(rc, course, detail, res);
+  // 按显式优先级 + 班号/时间/地点稳定排序跨页签候选班
+  combinedMatched.sort(matchLib.compareRankedCandidates);
+
+  if (!combinedMatched.length) {
+    var allTeachers = [];
+    for (var t = 0; t < allDetails.length; t++) {
+      var ts = matchLib.parseTeachers(allDetails[t].jsxx || allDetails[t].jsxm || '');
+      for (var k = 0; k < ts.length; k++) {
+        if (allTeachers.indexOf(ts[k]) === -1) allTeachers.push(ts[k]);
+      }
+    }
+    log('[过滤未命中] ' + desc + ' 共 ' + allDetails.length + ' 个教学班，无一满足 (' + matchLib.describeRule(rule) +
+        ')；当前可选教师: ' + (allTeachers.join(' / ') || '无'), 'warn');
+    markRuleCooldown(rule, course, 30000);
+    return;
+  }
+
+  // 统计候选班凭据与余量就绪状态
+  var skipStats = { noCred: 0, unknownSeat: 0, lowSeat: 0 };
+  var eligible = [];
+  for (var i = 0; i < combinedMatched.length; i++) {
+    var cand = combinedMatched[i];
+    var d = cand.detail;
+    if (!d || !d.do_jxb_id || !String(d.do_jxb_id).trim()) {
+      skipStats.noCred++;
+      continue;
+    }
+    if (state.checkSeat) {
+      var seatInfo = computeSeat(d);
+      if (seatInfo.known && seatInfo.seat < state.minSeat) {
+        skipStats.lowSeat++;
+        continue;
+      }
+      if (!seatInfo.known) {
+        skipStats.unknownSeat++;
+      }
+    }
+    eligible.push(cand);
+  }
+
+  if (!eligible.length) {
+    var summary = formatSkipSummary(skipStats);
+    log(summary.tag + ' ' + desc + ' | ' + summary.text + ' | ' +
+        combinedMatched.map(function (c) { return formatDetailBrief(c.detail); }).join(' ; ') + '，继续监控…', summary.level);
+    return;
+  }
+
+  var tried = 0;
+  var lastOutcome = '';
+  for (var eIdx = 0; eIdx < eligible.length; eIdx++) {
+    var pick = eligible[eIdx];
+
+    // 决策 3-A / 4-A：存在同优先级并列候选教学班无法唯一区分时暂停提交，输出脱敏候选摘要并进入冷却
+    if (hasPriorityTie(combinedMatched, pick)) {
+      var candSummary = combinedMatched.map(function (x) {
+        var tabLabel = x.bucket && x.bucket.tab ? (' [' + formatTabTag(x.bucket.tab) + ']') : '';
+        return formatDetailBrief(x.detail) + tabLabel;
+      }).join(' ; ');
+      if (matchLib.isFuzzyRule(rule)) {
+        log('[模糊命中暂停] ' + desc + ' 仅凭模糊条件命中 ' + combinedMatched.length +
+            ' 个无法唯一定位的教学班，已暂停提交并进入冷却: ' + candSummary + '（规则: ' + matchLib.describeRule(rule) + '）', 'warn');
+      } else {
+        log('[多候选暂停] ' + desc + ' 存在多个同优先级候选教学班，无法唯一区分最高优先级，已暂停自动提交: ' +
+            candSummary + '（规则: ' + matchLib.describeRule(rule) + '）', 'warn');
+      }
+      markRuleCooldown(rule, course, 60000);
+      return;
+    }
+
+    var detail = pick.detail;
+    var pickCourse = pick.course || course;
+    var pickTab = pick.bucket && pick.bucket.tab ? pick.bucket.tab : null;
+    var pickTabParams = pick.bucket && pick.bucket.tabParams ? pick.bucket.tabParams : state.tabParams;
+
+    if (state.checkSeat && !computeSeat(detail).known) {
+      log('[余量未知] ' + desc + ' | ' + formatDetailBrief(detail) +
+          ' — 无法确认最低余量(minSeat=' + state.minSeat + ')，继续尝试提交', 'warn');
+    }
+
+    // 多页签串行提交前重验当前服务端页签与会话有效性
+    var verifiedTabParams = pickTabParams;
+    if (pickTab && pickTab.requiresSwitch !== false && state.activeTabKey !== pickTab.key) {
+      verifiedTabParams = await ensureServerTab(rc, pickTab);
+    }
+
+    tried++;
+    log('[选课] 命中目标班，提交: ' + desc + ' | ' + formatDetailBrief(detail) +
+        (pickTab ? (' | 页签: ' + formatTabTag(pickTab)) : '') +
+        ' | 规则: ' + matchLib.describeRule(rule), 'info');
+    var res = await submitSelect(rc, pickCourse, detail, roundCtx, pickTab, verifiedTabParams);
+    lastOutcome = await handleSubmitResult(rc, pickCourse, detail, res, eIdx < eligible.length - 1, roundCtx, pickTab, verifiedTabParams);
+    if (lastOutcome === 'ok' || lastOutcome === 'manual_hold') return;
+    if (lastOutcome === 'conflict' && eIdx < eligible.length - 1) {
+      log('[选课] 当前候选班时间冲突，尝试下一顺位候选班…', 'warn');
+      continue;
+    }
+  }
+
+  if (tried === 0) return;
+
+  // 若所有有余量的候选班均未成功，按最后一次结果冷却
+  if (lastOutcome === 'conflict') markCooldown(course, 60000);
+  else if (lastOutcome === 'full') markCooldown(course, Math.max(5000, Math.round(state.interval * 2000)));
+  else markCooldown(course, 30000);
 }
 
-async function handleSubmitResult(rc, course, detail, res) {
-  var kchKey = String(course.kch || course.kch_id);
-  var desc = '[' + (course.kch || course.kch_id) + '] ' + course.kcmc;
+async function selectFlow(rc, course, rule, jxbNameMap, detailCache, roundCtx, tab, tabParams) {
+  var singleGroup = {
+    courseKey: getCourseKey(course),
+    course: course,
+    entries: [{
+      course: course,
+      bucket: { tab: tab || null, tabParams: tabParams || state.tabParams, jxbNameMap: jxbNameMap || {} }
+    }]
+  };
+  return await selectFlowGroup(rc, singleGroup, rule, detailCache, roundCtx);
+}
+
+async function handleSubmitResult(rc, course, detail, res, hasMoreCandidates, roundCtx, tab, tabParams) {
+  var kchKey = getCourseKey(course);
+  var desc = '[' + kchKey + '] ' + course.kcmc + ' (' + formatDetailBrief(detail) + ')';
   var flag = res && (res.flag != null ? String(res.flag) : '');
   var msg = res && res.msg ? String(res.msg) : '';
-  if (flag === '1') {
-    log('[成功] 抢课成功: ' + desc, 'ok');
-    notify('抢课成功', course.kcmc + ' 已选上');
+  // NWU zzxkYzbChoosedZy.js:1437 认定 flag 1(成功) / 3(成功且免费学分达上限) / 6(已选中) 均为成功
+  if (flag === '1' || flag === '3' || flag === '6') {
+    log('[成功] 抢课成功(flag=' + flag + '): ' + desc, 'ok');
+    notify('抢课成功', desc + ' 已选上');
     beep();
     state.claim[kchKey] = true;
     state.cooldown[kchKey] = 0;
-  } else {
-    log('[失败] ' + desc + (msg ? ' - ' + msg : ' - flag=' + flag), 'err');
-    if (/冲突/.test(msg)) {
-      await conflictLib.resolveConflict(deps(rc), course, detail, msg);
-    } else {
-      markCooldown(course, 30000);
-      state.claim[kchKey] = false;
-      notify('选课失败', msg || ('flag=' + flag));
-    }
+    return 'ok';
   }
+  log('[失败] ' + desc + (msg ? ' - ' + msg : ' - flag=' + flag), 'err');
+  if (/冲突/.test(msg) || flag === '2') {
+    if (state.autoDropOnConflict && isSubmitArmed()) {
+      var cr = await conflictLib.resolveConflict(deps(rc, roundCtx, tab, tabParams), course, detail, msg);
+      if (cr && cr.status === 'reselect_ok') {
+        log('[成功] 退选重选抢课成功(flag=' + cr.flag + '): ' + desc, 'ok');
+        notify('抢课成功', desc + ' 已选上');
+        beep();
+        state.claim[kchKey] = true;
+        state.cooldown[kchKey] = 0;
+        return 'ok';
+      }
+      if (cr && cr.status === 'manual_hold') {
+        return 'manual_hold';
+      }
+      return 'conflict';
+    }
+    if (!hasMoreCandidates) {
+      log('[冲突] 检测到时间冲突（autoDropOnConflict=false，不自动退课），60s 后重试', 'warn');
+      notify('选课时间冲突', desc + ' 与已选课时间冲突');
+    }
+    return 'conflict';
+  }
+  if (flag === '-1') return 'full';
+  notify('选课失败', msg || ('flag=' + flag));
+  return 'err';
 }
 
-function deps(rc) {
+function deps(rc, roundCtx, tab, tabParams) {
   return {
     api: {
-      post: function (pathname, obj) { return apiPost(rc, pathname, obj); },
-      submit: function (course, detail) { return submitSelect(rc, course, detail); }
+      post: function (pathname, obj) {
+        if (/tuikBc|xkBcZyZzxkYzb/i.test(String(pathname || '')) && !isSubmitArmed()) {
+          return Promise.reject(new Error('当前未武装实跑模式，禁止执行选退课请求'));
+        }
+        return apiPost(rc, pathname, obj);
+      },
+      submit: function (course, detail) { return submitSelect(rc, course, detail, roundCtx, tab, tabParams); }
     },
     templates: templates,
     state: state,
+    tabParams: tabParams || state.tabParams,
     log: log,
     notify: notify,
     markCooldown: markCooldown,
-    handleSubmitResult: function (c, d, r) { return handleSubmitResult(rc, c, d, r); },
-    sleep: params.sleep
+    handleSubmitResult: function (c, d, r) { return handleSubmitResult(rc, c, d, r, false, roundCtx, tab, tabParams); },
+    sleep: sleep
   };
+}
+
+async function disposeRc(rc) {
+  if (!rc || typeof rc.dispose !== 'function') return;
+  if (disposedContexts) {
+    if (disposedContexts.has(rc)) return;
+    disposedContexts.add(rc);
+  } else {
+    if (rc.__grabberDisposed) return;
+    rc.__grabberDisposed = true;
+  }
+  try { await rc.dispose(); } catch (e) {}
 }
 
 function handleSessionExpired() {
@@ -476,38 +1541,186 @@ function handleSessionExpired() {
     ? '服务器场景：请在本机重跑一次登录生成新的 ' + (cfg.stateFile || 'state.json') + ' 后传回服务器。'
     : '请重新运行本工具并手动登录（会话会自动复用已保存模板）。', 'warn');
   notify('选课工具会话过期', '需要重新登录');
-  process.exitCode = 2;
+  state.exitCode = 2;
+  if (bindProcessExit) process.exitCode = 2;
 }
 
-async function runLoop(rc) {
-  var built = matchLib.buildTargets(cfg.targets || {});
-  state.targets = built.list;
-  state.njdm = built.njdm;
-  if (!state.targets.length) {
-    log('没有配置目标课程：请编辑 config.json 的 targets（kch 课程号 / jxb 教学班ID / kw 关键词，至少填一个；njdm_id 年级过滤可选）', 'err');
-    process.exit(1);
-  }
-  log('======================================', 'info');
-  log('开始' + (state.dryRun ? '干跑' : '实跑') + '：间隔 ' + state.interval + 's | 类别 kklxdm=' + state.kklxdm + ' | 目标 ' + state.targets.length + ' 条' + (state.dryRun ? '（只监控，不提交）' : ''), 'info');
-
-  while (true) {
-    try {
-      await scanOnce(rc);
-    } catch (e) {
-      if (e instanceof SessionError) { handleSessionExpired(); break; }
-      log('[循环] 异常: ' + e.message, 'err');
+async function runLoop(rc, loopOpts) {
+  loopOpts = loopOpts || {};
+  var loopMaxRounds = loopOpts.maxRounds != null ? loopOpts.maxRounds : maxRounds;
+  try {
+    if (!state.rules.length) {
+      // 仅 dryRun=true 时允许空 targets：执行一次列表连通性自检后退出
+      var sample = await doQuery(rc);
+      log('[自检成功] 选课列表接口连通正常，当前类别(kklxdm=' + state.kklxdm + ')共返回 ' + sample.length + ' 条记录', 'ok');
+      var showN = Math.min(5, sample.length);
+      for (var s = 0; s < showN; s++) {
+        var item = sample[s];
+        log('  示例 ' + (s + 1) + ': [' + (item.kch || item.kch_id || '') + '] ' + (item.kcmc || '') + ' (' + (item.jxbmc || '') + ')', 'dim');
+      }
+      log('连通性干跑完成！请在 config.json 的 targets 中填写目标课程与老师后再次运行。', 'ok');
+      return;
     }
-    await params.sleep(Math.round(state.interval * 1000));
+    log('======================================', 'info');
+    log('开始' + (isSubmitArmed() ? '实跑' : '干跑(含详情与教师筛选验证)') + '：间隔 ' + state.interval + 's | 页签范围=' + (state.kklxdm ? ('指定覆盖(' + state.kklxdm + ')') : '自动发现全部候选页签') +
+        ' | 目标规则 ' + state.rules.length + ' 条 | 余量检测=' + (state.checkSeat ? '开' : '关') +
+        ' | 冲突退课=' + (state.autoDropOnConflict ? '开' : '关'), 'info');
+    for (var i = 0; i < state.rules.length; i++) {
+      log('  目标 ' + (i + 1) + ': ' + matchLib.describeRule(state.rules[i]), 'info');
+    }
+
+    var rounds = 0;
+    while (!state.stopped) {
+      try {
+        await scanOnce(rc);
+      } catch (e) {
+        if (e instanceof SessionError) throw e;
+        log('[循环] 异常: ' + e.message, 'err');
+      }
+      if (typeof loopOpts.onRoundDone === 'function') loopOpts.onRoundDone();
+      if (state.stopped) break;
+      if (loopMaxRounds > 0 && ++rounds >= loopMaxRounds) break;
+      await sleep(Math.round(state.interval * 1000));
+    }
+  } catch (e) {
+    if (e instanceof SessionError) {
+      if (loopOpts.managedRelogin) throw e;
+      handleSessionExpired();
+      return;
+    }
+    throw e;
+  } finally {
+    clearAllTimers();
+    await disposeRc(rc);
   }
 }
 
 async function main() {
-  var rc = await ensureLogin();
-  await runLoop(rc);
+  state.rules = matchLib.buildRules(cfg.targets, { strictLegacy: true });
+  if (!state.rules.length) {
+    if (isSubmitArmed()) {
+      log('实跑模式(dryRun=false)下没有配置目标课程：请先编辑 config.json 的 targets 后再启动。', 'err');
+      throw new Error('实跑模式(dryRun=false)下没有配置目标课程：请先编辑 config.json 的 targets 后再启动。');
+    }
+    log('[提示] config.json 尚未填写 targets 目标课程；本次干跑将在选课开放后执行 1 次列表连通性自检。', 'warn');
+  }
+  var maxReloginAttempts = cfg.maxReloginAttempts != null
+    ? Math.max(0, parseInt(cfg.maxReloginAttempts, 10) || 0)
+    : 2;
+  var reloginAttempt = 0;
+  var roundsDone = 0;
+  var loginFn = ensureLoginOverride || ensureLogin;
+  var rc = await loginFn({ forceLogin: false, attempt: 0 });
+  while (!state.stopped) {
+    var remRounds = maxRounds > 0 ? Math.max(1, maxRounds - roundsDone) : 0;
+    try {
+      await runLoop(rc, {
+        managedRelogin: true,
+        maxRounds: remRounds,
+        onRoundDone: function () { roundsDone++; }
+      });
+      return;
+    } catch (e) {
+      if (!(e instanceof SessionError)) throw e;
+      if (state.stopped || reloginAttempt >= maxReloginAttempts) {
+        handleSessionExpired();
+        return;
+      }
+      reloginAttempt++;
+      log('== 会话已过期，正在自动重新打开登录页等待人工完成登录（第 ' + reloginAttempt + ' 次） ==', 'warn');
+      notify('选课工具会话过期', '已自动打开登录页，请人工完成登录后继续');
+      state.activeTabKey = '';
+      state.tabParams = {};
+      state.tabCooldown = {};
+      state.lastSwitchAt = 0;
+      state.discoveryReminded = false;
+      try {
+        rc = await loginFn({ forceLogin: true, attempt: reloginAttempt });
+        if (!rc) throw new Error('重新登录未返回有效请求上下文');
+      } catch (reErr) {
+        log('自动重新登录失败: ' + (reErr && reErr.message ? reErr.message : String(reErr)), 'err');
+        handleSessionExpired();
+        return;
+      }
+      state.exitCode = 0;
+      log('✓ 重新登录成功，已保留已完成与人工核对状态，继续自动发现与选课循环', 'ok');
+      if (maxRounds > 0 && roundsDone >= maxRounds) {
+        await disposeRc(rc);
+        return;
+      }
+    }
+  }
 }
 
-main().catch(function (e) {
-  log('致命错误: ' + e.message, 'err');
-  if (e.stack) log(e.stack.split('\n').slice(0, 3).join(' | '), 'dim');
-  process.exit(1);
-});
+  return {
+    cfg: cfg,
+    state: state,
+    templates: templates,
+    discovery: discovery,
+    logger: logger,
+    isSubmitArmed: isSubmitArmed,
+    tryDiscoverRuntime: tryDiscoverRuntime,
+    apiPost: apiPost,
+    doQuery: doQuery,
+    scanOnce: scanOnce,
+    dryRunInspect: dryRunInspect,
+    maybeAutoSelect: maybeAutoSelect,
+    selectFlow: selectFlow,
+    submitSelect: submitSelect,
+    handleSubmitResult: handleSubmitResult,
+    handleSessionExpired: handleSessionExpired,
+    disposeRc: disposeRc,
+    stop: stop,
+    getActiveTimerCount: getActiveTimerCount,
+    runLoop: runLoop,
+    main: main
+  };
+}
+
+function runCli() {
+  var rawCfg = loadConfigFile();
+  var validCfg;
+  try {
+    validCfg = validateConfig(rawCfg);
+  } catch (e) {
+    console.error('配置校验失败: ' + e.message);
+    process.exit(1);
+  }
+  var realLogger = notifyMod.makeLogger(validCfg);
+  var app = createGrabber({
+    cfg: validCfg,
+    logger: realLogger,
+    beep: notifyMod.beep,
+    bindProcessExit: true
+  });
+  var onSignal = function (sig) {
+    realLogger.log('收到退出信号(' + sig + ')，正在停止轮询并清理资源…', 'warn');
+    app.stop();
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  app.main().catch(function (e) {
+    if (e instanceof SessionError) {
+      app.handleSessionExpired();
+      return;
+    }
+    realLogger.log('致命错误: ' + e.message, 'err');
+    if (e.stack) realLogger.log(e.stack.split('\n').slice(0, 3).join(' | '), 'dim');
+    process.exit(1);
+  });
+}
+
+if (require.main === module) {
+  runCli();
+}
+
+module.exports = {
+  createGrabber: createGrabber,
+  validateConfig: validateConfig,
+  isSameCourse: isSameCourse,
+  computeSeat: computeSeat,
+  classifyCandidates: classifyCandidates,
+  formatSkipSummary: formatSkipSummary,
+  SessionError: SessionError,
+  NoClassError: NoClassError
+};

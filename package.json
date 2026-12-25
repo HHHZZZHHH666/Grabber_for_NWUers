@@ -1,8 +1,8 @@
 {
-  "name": "xuanke-grabber",
+  "name": "grabber_for_nwuers",
   "version": "0.1.0",
   "private": true,
-  "description": "正方教务系统自动抢课独立工具（手动登录 + 接口抢课）",
+  "description": "Grabber_for_NWUers · 面向 NWU 同学的非官方正方教务选课助手",
   "license": "MIT",
   "main": "grab.js",
   "scripts": {

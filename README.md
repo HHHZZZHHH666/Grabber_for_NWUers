@@ -1,174 +1,178 @@
-<h1 align="center">⚡ 【2026最新】正方教务系统抢课脚本</h1>
-<h3 align="center">深度抓包分析教务系统接口 · 1.5 秒完成抢课</h3>
+# Grabber_for_NWUers
 
-<p align="center"><em>"每次选课开放的前 30 秒，当别人还在输入密码、点击界面的时候，你已经用 1.5 秒完成了选课。"</em></p>
+面向 NWU 同学的非官方选课助手，适配正方教务系统 V-9.0。当前提供 Node.js + Playwright 命令行版本，支持跨分项查询、按教师和时间筛选教学班、检查余量。首次使用请保持 `dryRun: true`，先核对匹配结果。
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Node.js-16+-339933?logo=nodedotjs&logoColor=white" alt="node">
-  <img src="https://img.shields.io/badge/Playwright-blue?logo=playwright&logoColor=white" alt="playwright">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
-</p>
+## 来源与致谢
 
-<p align="center">
-  🌐 <a href="README.md">中文</a> · <a href="https://github.com/ThisIsLittleSky/grabber">GitHub</a>
-</p>
+本项目基于 [ThisIsLittleSky/grabber](https://github.com/ThisIsLittleSky/grabber) 独立维护。感谢原作者 [ThisIsLittleSky](https://github.com/ThisIsLittleSky) 开源选课工具、提供基础实现和接口分析文档。本项目在此基础上增加了多页签自动发现、教学班优先级筛选与冲突保护，并补充了离线回归测试。
 
-<p align="center">
-  <a href="#优势">优势</a> ·
-  <a href="#技术栈">技术栈</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#配置说明">配置说明</a> ·
-  <a href="#会话与无人值守">无人值守</a> ·
-  <a href="#冲突自动重选">冲突自动重选</a> ·
-  <a href="#测试">测试</a> ·
-  <a href="#赞赏">赞赏</a> ·
-  <a href="#二次开发">二次开发</a> ·
-  <a href="#免责声明">免责声明</a>
-</p>
+保留原作者的版权声明，沿用 [MIT 许可证](LICENSE)。
 
-<p align="center">
-  无需开浏览器 → 登录-找课-选课 <strong>1.5 秒</strong> → 全自动无人值守<br/>
-  只需要提供 <strong>账号 · 密码 · 年级 · 课程名称</strong>，剩下的交给脚本。
-</p>
-
-<p align="center">
-  <a href="https://www.bilibili.com/video/BV17R866XEia">▶ 演示视频</a>
-</p>
+> 请遵守学校的选课规定。已实测分项查询和部分教学班余量查询。正式提交与退课尚未完成线上验证，选课结果以教务系统的已选课表为准。请勿公开个人配置、登录状态、请求模板或运行日志。
 
 ---
 
-## 优势
+## NWU 版做了哪些改进
 
-| 环节 | 手工方式 | 本工具 |
-|------|----------|--------|
-| 开浏览器 | 打开选课页、找入口 | ❌ 无需开浏览器 |
-| 登录 | 输账号密码、等验证码 | 会话复用，自动维持登录态 |
-| 找课 | 一页页翻课程列表 | 定时轮询，课程号/教学班/关键词自动匹配 |
-| 选课 | 抢名额、手点提交 | **1.5 秒完成**，命中即自动提交 |
-| 冲突 | 手动退课再选 | 自动退可选修课重选，绝不误退必修 |
+以下对照基于原作者的 [`3c48836` 版本](https://github.com/ThisIsLittleSky/grabber/tree/3c488367bc9495e2ee73d0d66de16c0a0f54aa88)。原版已实现浏览器登录、会话复用、课程轮询、自动提交和冲突重选。NWU 版沿用这套流程，重点改进了分项查询、教学班筛选和误操作防护。
 
-> 抢课拼的是速度。别人还在输密码的时候，你的课已经选完了。
+| 使用场景 | 原版 | NWU 版 |
+| --- | --- | --- |
+| 提前启动 | 登录后等待页面发出查询请求，采集参数 | 识别尚未开放的提示，先保存会话并定时刷新，开放后自动发现分项 |
+| 跨分项找课 | 一次按一个课程类别查询，默认类别为 `10` | 默认依次查询发现的所有分项，例如主修、体育和英语。支持分页、去重，也可指定单个类别 |
+| 选择教学班 | 按课程号、教学班 ID 或关键词匹配列表 | 每门课可单独设置教师优先级、班号、时间和地点。最高优先级并列或模糊匹配多门课时暂停，避免误选 |
+| 模拟运行 | 显示课程列表匹配结果 | 展开教学班详情，标出符合条件的班级，区分满员、余量未知和缺少提交凭据 |
+| 处理时间冲突 | 从冲突课程中寻找可退的选修课并重选 | 默认关闭自动退课。开启后要求时间可完整解析，且只有一门冲突课并可退。退后重选未确认时暂停并提醒核对 |
+| 登录失效 | 运行中提示重新登录并停止 | 主程序可重新打开登录窗口，登录后继续运行，保留已完成和待人工核对的课程 |
 
-## 技术栈
+**已选判定按课程处理。** 教师和时间用于筛选尚未选上的课程。只要已选课表中有同一门课，程序就会标记完成，即使任课教师不同也不会自动换班。
 
-- **Node.js** (>= 16)
-- **Playwright** — 虚拟浏览器登录 + 抓取会话
-- **纯 HTTP 请求** — 抢课核心不依赖页面 UI
+当前有 394 项离线测试断言，覆盖多分项查询、候选排序、重复提交保护及会话恢复。实际选课结果以教务系统为准。
 
-## 快速开始
+---
 
-```bash
-npm install                      # 安装依赖（含 Playwright 浏览器）
-Copy-Item config.example.json config.json   # 生成配置（PowerShell）
-# 编辑 config.json：填 targets 目标课程，可选填 login 账号密码
-node grab.js                     # 启动（弹出浏览器手动登录后自动抢课）
+## 环境与快速开始
+
+- 本地测试环境为 Node.js 24 和 Chrome。也可使用 Edge 或 Playwright Chromium。
+- 在项目根目录打开 PowerShell，依次运行以下命令。
+
+```powershell
+npm ci
+if (-not (Test-Path -LiteralPath config.json)) { Copy-Item config.example.json config.json }
+# 编辑 config.json，只需填写 base、目标课程 targets 与 dryRun（先保持 dryRun: true）
+node grab.js
 ```
 
-首次运行会弹出浏览器，登录选课页一次（验证码人工处理），之后会话自动复用。
+> 若 Windows PowerShell 限制脚本执行策略，可将 `npm` 替换为 `npm.cmd`。登录若出现验证码需人工输入，本工具不做验证码识别或绕过。
 
-## 配置说明
+---
 
-编辑 `config.json`：
+## 配置说明（虚构示例）
 
-| 键 | 默认 | 说明 |
+以下示例全部使用虚构地址、课程号与教师名（注意：无需填写 `kklxdm`、隐藏域或接口模板）：
+
+```json
+{
+  "base": "https://jwgl.example.edu.cn/jwglxt",
+  "indexPath": "/xsxk/zzxkyzb_cxZzxkYzbIndex.html",
+  "gnmkdm": "N253512",
+  "targets": [
+    {
+      "kch": "100101",
+      "kw": "示例大学物理",
+      "teacher": "李某,张某",
+      "cls": "02",
+      "jxbmc": "",
+      "sksj": "星期二第1-2节",
+      "jxdd": "",
+      "jxb": "",
+      "njdm_id": "2025"
+    }
+  ],
+  "intervalSec": 2.5,
+  "pageSize": 50,
+  "maxPages": 10,
+  "checkSeat": true,
+  "minSeat": 1,
+  "autoDropOnConflict": false,
+  "dryRun": true,
+  "headless": false,
+  "browserChannel": "chrome",
+  "loginTimeoutMin": 5,
+  "waitOpenMin": 30,
+  "waitOpenRefreshSec": 5,
+  "login": {
+    "username": "",
+    "password": ""
+  },
+  "notify": {
+    "webhook": "",
+    "beep": true
+  }
+}
+```
+
+### 关键配置项
+
+| 键 | 默认值 | 说明 |
 |---|---|---|
-| `targets.kch` | `""` | 课程号（纯数字），如 `207786` |
-| `targets.jxb` | `""` | 教学班 ID（32 位十六进制） |
-| `targets.kw` | `""` | 关键词（课程名/教学班名包含） |
-| `targets.njdm_id` | `2025` | 年级过滤，留空=不过滤 |
-| `login.username` / `login.password` | `""` | 登录账号密码（选填） |
-| `intervalSec` | `2.5` | 查询间隔秒数，勿低于 1.5 |
-| `kklxdm` | `10` | 课程类别（10=通识选修） |
-| `dryRun` | `true` | `true`=只监控不提交；`false`=实跑自动选课 |
-| `notify.webhook` | `""` | 成功/会话过期推送 URL（ServerChan/PushPlus 类） |
-| `notify.beep` | `true` | 成功/失败时控制台提示音 |
+| `base` | 必填 | 教务系统根地址（如 `https://jwgl.example.edu.cn/jwglxt`） |
+| `indexPath` / `gnmkdm` | `/xsxk/zzxkyzb_cxZzxkYzbIndex.html` / `N253512` | 自主选课入口路径与功能模块代码 |
+| `targets` | 推荐数组 | 目标课程意图规则数组：单条规则内非空字段为 **AND**；字段内中英文逗号/换行分隔为 **OR**，其中 `teacher` / `cls` / `sksj` / `jxdd` 按填写先后排优先级。单字段旧版单对象仍兼容；若旧版单对象混填多个定位字段（`kch`/`jxb`/`kw`/`jxbmc`），启动前直接报错并提示拆分为独立数组规则 |
+| `dryRun` | `true`（缺省开启） | **仅允许布尔值**。`true` 仅自动发现并输出详情匹配诊断，选课与退课调用均为 `0`；仅明确设为 `false` 才武装实跑提交 |
+| `kklxdm` | 可选（缺省为空） | 可选覆盖项。缺省时程序自动发现并串行扫描全部候选页签；填写单值（如 `"10"`）或多值（如 `"01,10"`）时仅扫描指定类别页签 |
+| `checkSeat` | `true`（缺省开启） | **仅允许布尔值**。开启时对已知余量低于 `minSeat` 的教学班直接跳过；余量未知时明确提示「无法确认最低余量」并继续尝试提交 |
+| `minSeat` | `1` | 余量阈值，已知余量达到 `minSeat` 即允许提交 |
+| `autoDropOnConflict` | `false`（缺省关闭） | **仅允许布尔值**。是否允许在满足严格条件时自动退选冲突通识选修课 |
+| `intervalSec` | `2.5` | 轮询间隔秒数（最低不小于 1，建议不低于 1.5） |
+| `pageSize` / `maxPages` | `50` / `10` | 课程列表分页大小与最大页数 |
+| `browserChannel` / `headless` | `"chrome"` / `false` | 优先复用的本机浏览器渠道（缺失时自动回退）与无头开关 |
+| `loginTimeoutMin` / `waitOpenMin` / `waitOpenRefreshSec` | `5` / `30` / `5` | 登录等待、未开放选课自动刷新蹲守时长（分钟）及刷新间隔（秒） |
+| `login` | `{username:"",password:""}` | 可选预填登录凭据；出现验证码仍需人工处理 |
+| `notify` | `{webhook:"",beep:true}` | 通知 Webhook 与提示音开关 |
 
-> `state.json` / `templates.json` 为运行时生成，自动复用。换机器/换账号需删除后重新登录一次。
-
-## 会话与无人值守
-
-- 登录成功即把会话写入 `state.json`，下次运行直接复用，无需再登；会话过期自动检测并提示重登。
-- **服务器部署**：本地登录一次 → 把整个目录（含 `state.json`、`templates.json`、`config.json`）拷到服务器 → `headless: true` + `dryRun: false` 运行 → 配好 `notify.webhook` 收通知。
-
-## 冲突自动重选
-
-提交返回"冲突"时，自动查询已选课程，解析上课时间找与目标课**时间重叠**的课：
-
-- 重叠课是**可退的选修课**（`kklxdm=10` 且 `rwlx=2`）→ 自动退掉，重新提交目标课。
-- 其余情况（必修/不可退/定位不到/退选失败）→ **一律只告警不动手**，冷却后重试。
-
-一句话：**只退可退选修课，绝不误退必修课。** 退选不可逆，实跑前务必先干跑确认。
-
-## 测试
-
-```bash
-npm test                         # 运行单元测试（node lib/self_test.js）
-```
-
-## 文档
-
-- [使用说明.md](使用说明.md) — 完整使用手册（配置、会话、冲突规则、故障排查）
-- [docs/接口分析.md](docs/接口分析.md) — 选课接口逆向分析
-- [docs/开发计划2.md](docs/开发计划2.md) — 本独立工具实现方案
-- ~~[docs/开发计划.md](docs/开发计划.md) — 油猴脚本版方案（首版，已弃用）~~
-
-> ⚠️ `config.json`（含账号密码）、`state.json`（含会话 cookie）、`templates.json` 等敏感/运行时文件已被 `.gitignore` 忽略，请勿提交。
-
-## 赞赏
-
-如果它帮你抢到了课，欢迎请作者喝杯咖啡 ☕
-
-<p align="center">
-  <img src="docs/paycode.jpg" alt="赞赏码" width="220">
-</p>
-
-## Roadmap
-
-规划中的功能方向，欢迎认领开发（对应 GitHub Issues 见文末链接）：
-
-- **友好的 UI 界面** — Web 或桌面客户端（形态待定，欢迎贡献者共创）
-- **多账号并发** — 多账号同时并行抢课，各自独立轮询 / 选课 / 冲突处理
-- **定时轮询** — ① 定时到点自动启动 ② 开抢窗口内自动提频，两者都支持
-- **多学校适配** — 内置几所学校的正方系统模板，选学校即可用
-
-> 每个方向对应一个 GitHub Issue，标有 `good first issue` / `help wanted`，可认领开发并提交 PR。
-
-## 二次开发
-
-本项目**允许二次开发**（MIT License）。你可以：
-
-- Fork 后自行修改、增强、打包分发。
-- 在此基础上开发自己的抢课工具。
-- 提交 PR 贡献回本项目。
-
-二次开发时可参考：
-
-- 核心代码：`grab.js` 与 `lib/`（匹配、冲突、参数解析）
-- [docs/接口分析.md](docs/接口分析.md) — 选课接口逆向分析
-- [docs/开发计划2.md](docs/开发计划2.md) — 独立工具实现方案
-
-请遵守 MIT License 及下方免责声明。
-
-## 免责声明
-
-本项目**仅供学习研究使用，请勿用于真实环境**。
-
-- 使用本工具可能违反你所在学校的选课系统使用条款，请自行评估风险。
-- 因个人操作不当（如误退课、误选课）造成的一切后果，**作者不承担任何责任**。
-- 本工具不保证抢课成功率，选课结果以教务系统为准。
-- **绿色上网，人人有责。**
+> 严禁向 `dryRun`、`checkSeat`、`autoDropOnConflict` 填入 `"true"`、`"false"`、`0`、`1`、`null` 或空串，否则启动前直接报错。
 
 ---
 
-<p align="center">
-  <sub>抢课不是目的，选到心仪的课才是。把体力活交给脚本，把时间留给真正重要的事情。</sub>
-</p>
+## 开放期验证顺序
 
-<p align="center">
-  <a href="https://github.com/ThisIsLittleSky/grabber/issues">Issues</a> ·
-  <a href="https://github.com/ThisIsLittleSky/grabber/pulls">Pull Requests</a>
-</p>
+1. **先干跑确认（`dryRun: true`）**：保持默认 `dryRun: true` 启动一次，确认程序自动发现全部候选页签、自动定位目标并获取到当轮详情凭据，同时提交与退课调用为 `0`。
+2. **核对命中摘要**：检查日志中脱敏输出的课程号、课程名、教师、班号、上课时间与自动绑定的页签类别（若出现 `[多候选暂停]` 或 `[模糊命中暂停]`，先补全 `teacher`/`cls`/`sksj` 等筛选条件）。
+3. **开启实跑（`dryRun: false`）**：仅修改一次 `dryRun` 为 `false` 后重新启动，无需再改动页签或模板参数；验证命中即提交、成功后去重及停止时资源清理。
+4. **恢复默认或持续监控**：验证完成后恢复 `dryRun: true` 安全默认，或按需保持持续监控直至手动关闭。
 
-<p align="center">
-  <sub>欢迎提交 Issue 和 Pull Request！</sub>
-</p>
+---
+
+## 冲突自动退课规则与高风险提示
+
+- **退课不可逆**：默认 `autoDropOnConflict: false`，遇到时间冲突只告警并尝试同一课程的下一唯一顺位候选班。
+- 即使手动设为 `true`，也必须**同时满足全部条件**才会执行退选：
+  1. 目标课与**全部已选课**的上课时间片及周次（单双周按实际周数奇偶筛选，如 `1-6(双)` 得 `2,4,6`，`2-6(单)` 得 `3,5`）均可完整解析；
+  2. 定位到**唯一 1 门**时间重叠的已选课程；
+  3. 该唯一冲突课程为可退通识选修课（`kklxdm=10` 且 `rwlx=2`）。
+- 存在多门冲突课（含“必修+可退选修”混合冲突或两门及以上可退选修冲突）、含不可退课程、无法定位冲突源或任一课程时间/周次无法完整解析时，**一律只告警不退课**。
+- **退后重选未确认保护**：若原课已退但重选目标课遇到满员、再次冲突、接口异常或会话过期，工具**绝不会递归再退其他课，也不会误标为完成**，而是输出「原课已退、目标未确认」告警并暂停该目标等待人工核对（人工核对状态跨规则且跨会话重登严格保留）。
+
+---
+
+## 退出条件与退出码
+
+| 场景 | 行为与退出码 |
+|---|---|
+| 配置非法（缺 `base`、布尔开关传入非布尔值、旧版单对象混填多个定位字段）或实跑模式（`dryRun: false`）无有效目标 | 启动前直接报错拦截，退出码 `1` |
+| 干跑模式（`dryRun: true`）且 `targets` 为空 | 执行 1 次列表连通性自检，释放请求上下文后正常退出（退出码 `0`） |
+| 运行中会话失效（`SessionError`） | 先释放失效上下文与处理中锁，保留 `claim` 与 `manualHold` 状态并自动重新打开登录页等待人工登录，重登成功后继续发现与提交；仅在重登失败/超限或独立无重登循环中终止，退出码 `2` |
+| 全部目标完成与手动停机 | 保留持续监控，不自动退出，需由用户手动关闭（如 `Ctrl+C`）；已完成课程不再重复处理，「自动发现完成」与「自动提交完成」单次提醒各只发一次，停止时清理在途计时器并幂等释放请求上下文 |
+
+---
+
+## 选课结果
+
+完成提醒也可能表示课程已在课表中。请在教务系统核实实际教学班，详见[结果码说明](使用说明.md#如何理解完成提醒)。
+
+---
+
+## 未验证项说明
+
+以下事项尚未经过真实选课开放期线上验证：
+1. 各分项能否完整返回全部教学班，以及正式提交、退选的实际结果。
+2. 具体学校/课程的实际页签结构、课程类别代码（`kklxdm`）与后端返回的 `sksj` 字符串实际格式；
+3. 实跑模式（`dryRun: false`）下的最终选课提交与教务系统已选课表落库结果；
+4. 父子多教学班、权重/志愿选课、强制选教材弹窗及退课短信验证码等特殊模式当前均未支持且未验证。
+
+---
+
+## 离线测试与安全边界
+
+```powershell
+node lib/self_test.js
+```
+
+- 离线测试全部使用虚构数据、假时钟与内存日志，不读取 `config.json` / `state.json` / `templates.json` / `grab.log`，不联网、不启动浏览器。
+- `config.json`、`state.json`、`templates.json`、`*.log` 已在 `.gitignore` 忽略，属敏感或运行时文件，请勿外传或提交；发现快照与运行日志均严格脱敏，绝不输出 Cookie、Token 或 `do_jxb_id` 明文。
+- 详细配置与故障排查请见 [使用说明.md](使用说明.md)。
+
+## 许可证与免责声明
+
+本项目基于 MIT License。使用本工具可能违反所在学校教务系统使用条款，由此产生的任何后果（包括误选、误退、账号受限等）由使用者自行承担。

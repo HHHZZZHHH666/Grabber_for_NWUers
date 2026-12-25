@@ -1,18 +1,32 @@
 {
-  "base": "http://60.8.3.210:8090/jwglxt",
+  "base": "https://jwgl.example.edu.cn/jwglxt",
   "indexPath": "/xsxk/zzxkyzb_cxZzxkYzbIndex.html",
   "gnmkdm": "N253512",
-  "targets": {
-    "kch": "",
-    "jxb": "",
-    "kw": "",
-    "njdm_id": "2025"
-  },
+  "targets": [
+    {
+      "kch": "",
+      "kw": "",
+      "teacher": "",
+      "cls": "",
+      "jxbmc": "",
+      "sksj": "",
+      "jxdd": "",
+      "jxb": "",
+      "njdm_id": ""
+    }
+  ],
   "intervalSec": 2.5,
-  "kklxdm": "10",
+  "pageSize": 50,
+  "maxPages": 10,
+  "checkSeat": true,
+  "minSeat": 1,
+  "autoDropOnConflict": false,
   "dryRun": true,
   "headless": false,
+  "browserChannel": "chrome",
   "loginTimeoutMin": 5,
+  "waitOpenMin": 30,
+  "waitOpenRefreshSec": 5,
   "login": {
     "username": "",
     "password": ""
