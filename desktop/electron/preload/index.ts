@@ -1,0 +1,60 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type { IpcRendererEvent } from 'electron'
+import { IPC_CHANNELS } from '../shared/types'
+import type {
+  DesktopSettings,
+  GrabberDesktopApi,
+  LogEntry,
+  StartRunParams,
+  StatusEvent,
+} from '../shared/types'
+
+const api: GrabberDesktopApi = {
+  getSettings() {
+    return ipcRenderer.invoke(IPC_CHANNELS.GET_SETTINGS)
+  },
+  saveSettings(settings: DesktopSettings) {
+    return ipcRenderer.invoke(IPC_CHANNELS.SAVE_SETTINGS, settings)
+  },
+  connect(opts?: { forceLogin?: boolean }) {
+    return ipcRenderer.invoke(IPC_CHANNELS.CONNECT, opts ?? {})
+  },
+  refreshTabs(opts?: { allowLogin?: boolean; forceLogin?: boolean }) {
+    return ipcRenderer.invoke(IPC_CHANNELS.REFRESH_TABS, opts ?? {})
+  },
+  start(params: StartRunParams) {
+    return ipcRenderer.invoke(IPC_CHANNELS.START, params)
+  },
+  stop(reason?: string) {
+    return ipcRenderer.invoke(IPC_CHANNELS.STOP, reason)
+  },
+  clearManualHold(holdId: string) {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLEAR_MANUAL_HOLD, holdId)
+  },
+  getStatus() {
+    return ipcRenderer.invoke(IPC_CHANNELS.GET_STATUS)
+  },
+  getAppMeta() {
+    return ipcRenderer.invoke(IPC_CHANNELS.GET_APP_META)
+  },
+  onStatus(listener: (event: StatusEvent) => void) {
+    const wrapped = (_event: IpcRendererEvent, payload: StatusEvent) => {
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.EVENT_STATUS, wrapped)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_STATUS, wrapped)
+    }
+  },
+  onLog(listener: (entry: LogEntry) => void) {
+    const wrapped = (_event: IpcRendererEvent, payload: LogEntry) => {
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.EVENT_LOG, wrapped)
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_LOG, wrapped)
+    }
+  },
+}
+
+contextBridge.exposeInMainWorld('grabberApi', api)

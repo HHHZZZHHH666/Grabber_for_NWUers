@@ -1,0 +1,36 @@
+{
+  "name": "grabber-for-nwuers-desktop",
+  "version": "0.1.0",
+  "main": "dist-electron/main/index.js",
+  "description": "Grabber_for_NWUers Windows Desktop Application",
+  "author": "Grabber_for_NWUers Contributors",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.preload.json",
+    "test": "vitest run tests/unit",
+    "test:ui": "vitest run tests/ui",
+    "build": "npm run typecheck && vite build",
+    "build:win": "npm run typecheck && vite build && node scripts/stage-core.mjs && electron-builder --win --x64 --publish never",
+    "verify:package": "node scripts/verify-package.mjs"
+  },
+  "dependencies": {
+    "naive-ui": "^2.41.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "@vue/test-utils": "^2.4.6",
+    "electron": "^42.1.0",
+    "electron-builder": "^26.8.1",
+    "happy-dom": "^17.4.4",
+    "typescript": "^6.0.3",
+    "vite": "^8.0.16",
+    "vite-plugin-electron": "^1.0.1",
+    "vitest": "^3.1.1",
+    "vue": "^3.5.35",
+    "vue-tsc": "^3.3.3"
+  }
+}

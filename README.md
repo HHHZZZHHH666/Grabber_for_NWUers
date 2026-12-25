@@ -1,14 +1,18 @@
 # Grabber_for_NWUers
 
-面向 NWU 同学的非官方选课助手，适配正方教务系统 V-9.0。当前提供 Node.js + Playwright 命令行版本，支持跨分项查询、按教师和时间筛选教学班、检查余量。首次使用请保持 `dryRun: true`，先核对匹配结果。
+适配正方教务系统 V-9.0 的非官方选课助手，针对 NWU 做了优化。其他使用正方 9.0 的高校也可试用，实际兼容性取决于学校配置。**Windows 桌面端**和 **Node.js 命令行版**均支持自动发现选课分项、按教师和时间筛选教学班、检查余量。首次使用请先在模拟模式核对结果。
+
+## [下载 Windows x64 公开测试版 v0.1.0](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.0)
+
+在发布页的 Assets 中选择 `Portable.exe` 结尾的免安装版或 `Setup.exe` 结尾的安装包。两者均未进行数字签名，Windows 可能提示未知发布者。请从本仓库下载，并按[使用说明](使用说明.md)对照 `SHA256SUMS.txt` 校验。需要 Chrome 或 Edge，无需另装 Node.js。
 
 ## 来源与致谢
 
-本项目基于 [ThisIsLittleSky/grabber](https://github.com/ThisIsLittleSky/grabber) 独立维护。感谢原作者 [ThisIsLittleSky](https://github.com/ThisIsLittleSky) 开源选课工具、提供基础实现和接口分析文档。本项目在此基础上增加了多页签自动发现、教学班优先级筛选与冲突保护，并补充了离线回归测试。
+本项目基于 [ThisIsLittleSky/grabber](https://github.com/ThisIsLittleSky/grabber) 独立维护。感谢原作者 [ThisIsLittleSky](https://github.com/ThisIsLittleSky) 开源选课工具、提供基础实现和接口分析文档；桌面端工程骨架取自 [electron-vite-vue](https://github.com/electron-vite/electron-vite-vue)（同样遵循 MIT 许可）。本项目在此基础上增加了多页签自动发现、教学班优先级筛选、冲突保护、Windows 单窗口桌面端与离线回归测试。
 
-保留原作者的版权声明，沿用 [MIT 许可证](LICENSE)。
+保留原项目与桌面模板的版权声明，两份 MIT 许可分别保存于 [LICENSE](LICENSE) 与 [desktop/LICENSE-TEMPLATE-MIT.txt](desktop/LICENSE-TEMPLATE-MIT.txt)。
 
-> 请遵守学校的选课规定。NWU 开放期已实测分项查询、部分教学班余量查询和选课请求提交。提交后请到教务系统的已选课表核实结果。自动退课尚未经过线上验证。请勿公开个人配置、登录状态、请求模板或运行日志。
+> 请遵守学校的选课规定。选课接口开放期已实测分项查询、教学班筛选、余量读取和单门课程正式提交。提交后请到教务系统的已选课表核实结果。自动退课尚未经过线上验证，建议保持关闭。请勿公开个人配置、登录状态、请求模板或运行日志。
 
 ---
 
@@ -27,11 +31,45 @@
 
 **已选判定按课程处理。** 教师和时间用于筛选尚未选上的课程。只要已选课表中有同一门课，程序就会标记完成，即使任课教师不同也不会自动换班。
 
-当前有 394 项离线测试断言，覆盖多分项查询、候选排序、重复提交保护及会话恢复。实际选课结果以教务系统为准。
+v0.1.0 通过 422 项核心离线断言和 38 项桌面端单元及界面测试，覆盖多分项查询、候选排序、重复提交保护、会话恢复、数据目录隔离与可取消停止。实际选课结果以教务系统为准。
 
 ---
 
-## 环境与快速开始
+## Windows 桌面端（无需终端）
+
+桌面端位于 `desktop/` 目录，复用仓库根目录的唯一业务核心 `grab.js` 与 `lib/`：
+- **默认安全**：每次启动默认「模拟运行（零提交）」、冲突自动退课默认关闭且不持久化；登录密码由独立浏览器窗口处理，软件默认不保存密码。
+- **用户数据隔离**：桌面端配置、会话与日志统一写入系统 `userData` 下的 `grabber-data` 目录（按教务地址隔离），即使安装目录含中文/空格或不可写也可正常运行。
+- **单窗口流程**：顶部连接状态与设置 → 分项自动/指定选择 → 目标课程表格与添加/编辑弹窗 → 主控启动/停止 → 实时脱敏日志（最近 500 行）。
+
+### 桌面端开发、测试与打包命令（PowerShell，在仓库根目录执行）
+
+```powershell
+# 1. 安装桌面依赖（首次生成锁文件后使用 ci）
+npm.cmd --prefix desktop ci
+
+# 2. 类型检查（覆盖主进程、沙箱预加载、渲染进程）
+npm.cmd --prefix desktop run typecheck
+
+# 3. 离线单元测试与界面交互测试
+npm.cmd --prefix desktop test
+npm.cmd --prefix desktop run test:ui
+
+# 4. 本地开发启动
+npm.cmd --prefix desktop run dev
+
+# 5. 构建 Windows x64 安装版（NSIS）与免安装版（Portable），显式关闭自动发布
+npm.cmd --prefix desktop run build:win
+
+# 6. 核验打包产物（ASAR、白名单核心、双份许可、离线冒烟与 SHA-256 清单）
+npm.cmd --prefix desktop run verify:package
+```
+
+> 若出现浏览器无法启动提示，请确认本机已安装最新版 Chrome 或 Microsoft Edge，或在桌面端「设置」中切换登录浏览器偏好。
+
+---
+
+## 环境与快速开始（命令行版）
 
 - 本地测试环境为 Node.js 24 和 Chrome。也可使用 Edge 或 Playwright Chromium。
 - 在项目根目录打开 PowerShell，依次运行以下命令。
@@ -153,13 +191,11 @@ node grab.js
 
 ---
 
-## 未验证项说明
+## v0.1.0 验证范围
 
-以下事项尚未经过真实选课开放期线上验证：
-1. 各分项能否完整返回全部教学班，以及自动退课的实际结果。
-2. 具体学校/课程的实际页签结构、课程类别代码（`kklxdm`）与后端返回的 `sksj` 字符串实际格式；
-3. 实跑模式（`dryRun: false`）下的最终选课提交与教务系统已选课表落库结果；
-4. 父子多教学班、权重/志愿选课、强制选教材弹窗及退课短信验证码等特殊模式当前均未支持且未验证。
+两个版本都通过了 Windows 11 x64 虚拟机离线验收。Portable 另在 NWU 实测了登录、分项发现、教师与时间联合筛选和一次正式选课。该次提交返回成功，网页显示成功，随后两轮查询中未观察到重复提交。
+
+尚未覆盖全部课程类别、其他学校的字段差异、线上自动退课以及安装包升级和卸载。当前不支持父子教学班、权重或志愿选课、强制选教材弹窗、退课短信验证码等特殊流程。
 
 ---
 

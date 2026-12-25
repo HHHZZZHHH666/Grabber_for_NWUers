@@ -1,0 +1,241 @@
+export type TabScopeMode = 'auto' | 'specified'
+export type RunMode = 'dry' | 'live'
+export type BrowserChannel = 'chrome' | 'msedge' | ''
+
+export type TaskPhase =
+  | 'idle'
+  | 'waiting_login'
+  | 'waiting_open'
+  | 'discovering'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'error'
+
+export type ConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'authenticated'
+  | 'waiting_open'
+  | 'expired'
+
+export type TargetRuntimeStatus =
+  | 'waiting'
+  | 'unmatched'
+  | 'multi_candidate'
+  | 'low_seat'
+  | 'unknown_seat'
+  | 'no_cred'
+  | 'selected'
+  | 'submitted'
+  | 'manual_hold'
+  | 'conflict'
+  | 'error'
+
+export interface TargetRuleInput {
+  id: string
+  kch: string
+  kw: string
+  teacher: string
+  cls: string
+  jxbmc: string
+  sksj: string
+  jxdd: string
+  jxb: string
+  njdm_id: string
+}
+
+export interface DesktopSettings {
+  base: string
+  indexPath: string
+  gnmkdm: string
+  accountScope: string
+  accountProfiles: string[]
+  tabScopeMode: TabScopeMode
+  selectedKklxdm: string[]
+  targets: TargetRuleInput[]
+  intervalSec: number
+  checkSeat: boolean
+  minSeat: number
+  beep: boolean
+  browserChannel: BrowserChannel
+  loginTimeoutMin: number
+  waitOpenMin: number
+  waitOpenRefreshSec: number
+}
+
+export interface ScopeInfo {
+  base: string
+  normalizedBase: string
+  accountScope: string
+  scopeId: string
+  confirmed: boolean
+  legacyDefaultExists: boolean
+}
+
+export interface ManualHoldRecord {
+  holdId: string
+  kch_id: string
+  kch: string
+  kcmc: string
+  jxb_id?: string
+  status: 'pending_write' | 'manual_hold'
+  reason: string
+  createdAt: number
+  updatedAt: number
+  ruleId?: string
+}
+
+export interface StartRunParams {
+  mode: RunMode
+  autoDropOnConflict: boolean
+  checkSeat?: boolean
+  beep?: boolean
+  tabScopeMode?: TabScopeMode
+  selectedKklxdm?: string[]
+}
+
+export interface TabInfo {
+  key: string
+  kklxdm: string
+  name: string
+  count: number | null
+  status: 'idle' | 'ok' | 'empty' | 'failed' | 'cooldown'
+  updatedAt: number
+  error?: string
+}
+
+export interface TargetStatusRecord {
+  ruleId: string
+  courseKey: string
+  kch: string
+  kcmc: string
+  status: TargetRuntimeStatus
+  summary: string
+  candidates?: string[]
+  updatedAt: number
+}
+
+export interface LogEntry {
+  runId: string
+  seq: number
+  ts: number
+  level: string
+  msg: string
+}
+
+export interface StatusSnapshot {
+  runId: string | null
+  busy: boolean
+  operation: 'none' | 'connect' | 'refreshTabs' | 'run'
+  mode: RunMode
+  autoDropOnConflict: boolean
+  phase: TaskPhase
+  phaseMessage: string
+  connection: ConnectionState
+  tabs: TabInfo[]
+  tabsDiscoveredAt: number | null
+  lastQueryAt: number | null
+  currentTabName: string
+  targetStatuses: Record<string, TargetStatusRecord>
+  pendingManualHold: string[]
+  manualHolds: ManualHoldRecord[]
+  manualHoldStorageError?: string
+  unconfirmedWorkerExit?: boolean
+  activeScope: ScopeInfo
+  allDoneNotified: boolean
+  lastError: string
+  logs: LogEntry[]
+}
+
+export interface StatusEvent {
+  runId: string
+  seq: number
+  ts: number
+  type: string
+  snapshot: StatusSnapshot
+  payload?: Record<string, unknown>
+}
+
+export interface SaveSettingsResult {
+  ok: boolean
+  settings?: DesktopSettings
+  error?: string
+}
+
+export interface ConnectResult {
+  ok: boolean
+  runId?: string
+  authenticated?: boolean
+  waitingOpen?: boolean
+  cancelled?: boolean
+  tabs?: TabInfo[]
+  message?: string
+  error?: string
+}
+
+export interface RefreshTabsResult {
+  ok: boolean
+  runId?: string
+  tabs?: TabInfo[]
+  waitingOpen?: boolean
+  needsLogin?: boolean
+  cancelled?: boolean
+  updatedAt?: number
+  error?: string
+}
+
+export interface StartRunResult {
+  ok: boolean
+  runId?: string
+  error?: string
+}
+
+export interface StopRunResult {
+  ok: boolean
+  error?: string
+}
+
+export interface ClearManualHoldResult {
+  ok: boolean
+  snapshot?: StatusSnapshot
+  error?: string
+}
+
+export interface AppMetaInfo {
+  version: string
+  productName: string
+  upstreamCredit: string
+  licenses: {
+    upstream: string
+    template: string
+  }
+}
+
+export interface GrabberDesktopApi {
+  getSettings(): Promise<DesktopSettings>
+  saveSettings(settings: DesktopSettings): Promise<SaveSettingsResult>
+  connect(opts?: { forceLogin?: boolean }): Promise<ConnectResult>
+  refreshTabs(opts?: { allowLogin?: boolean; forceLogin?: boolean }): Promise<RefreshTabsResult>
+  start(params: StartRunParams): Promise<StartRunResult>
+  stop(reason?: string): Promise<StopRunResult>
+  clearManualHold(holdId: string): Promise<ClearManualHoldResult>
+  getStatus(): Promise<StatusSnapshot>
+  getAppMeta(): Promise<AppMetaInfo>
+  onStatus(listener: (event: StatusEvent) => void): () => void
+  onLog(listener: (entry: LogEntry) => void): () => void
+}
+
+export const IPC_CHANNELS = {
+  GET_SETTINGS: 'grabber:getSettings',
+  SAVE_SETTINGS: 'grabber:saveSettings',
+  CONNECT: 'grabber:connect',
+  REFRESH_TABS: 'grabber:refreshTabs',
+  START: 'grabber:start',
+  STOP: 'grabber:stop',
+  CLEAR_MANUAL_HOLD: 'grabber:clearManualHold',
+  GET_STATUS: 'grabber:getStatus',
+  GET_APP_META: 'grabber:getAppMeta',
+  EVENT_STATUS: 'grabber:event:status',
+  EVENT_LOG: 'grabber:event:log',
+} as const

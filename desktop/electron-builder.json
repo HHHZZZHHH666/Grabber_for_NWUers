@@ -1,0 +1,72 @@
+{
+  "$schema": "./node_modules/app-builder-lib/scheme.json",
+  "appId": "io.github.hhhzzzhhh666.grabber-for-nwuers",
+  "asar": true,
+  "productName": "Grabber_for_NWUers",
+  "directories": {
+    "output": "release/${version}"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*",
+    "LICENSE-TEMPLATE-MIT.txt",
+    "package.json",
+    "!tests/**/*",
+    "!stage/**/*",
+    "!scripts/**/*",
+    "!worker/**/*",
+    "!**/*.log",
+    "!**/config.json",
+    "!**/state.json",
+    "!**/templates.json"
+  ],
+  "extraResources": [
+    {
+      "from": "stage/core",
+      "to": "core",
+      "filter": [
+        "**/*"
+      ]
+    },
+    {
+      "from": "stage/core/node_modules",
+      "to": "core/node_modules",
+      "filter": [
+        "**/*"
+      ]
+    },
+    {
+      "from": "stage/licenses",
+      "to": "licenses",
+      "filter": [
+        "**/*"
+      ]
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      },
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ]
+  },
+  "nsis": {
+    "artifactName": "${productName}-Windows-x64-${version}-Setup.${ext}",
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false
+  },
+  "portable": {
+    "artifactName": "${productName}-Windows-x64-${version}-Portable.${ext}"
+  }
+}
