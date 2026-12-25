@@ -54,7 +54,17 @@ export function validateBaseUrl(raw: unknown, allowLocalHttp = false): BaseUrlVa
   if (!u.hostname) {
     return { ok: false, normalized: '', error: '教务系统地址缺少有效主机名' }
   }
-  return { ok: true, normalized: text }
+  if (u.username || u.password) {
+    return { ok: false, normalized: '', error: '教务地址中不能包含账号或密码' }
+  }
+  const root = u.pathname.replace(/\/+$/, '').replace(
+    /\/(?:xsxk\/zzxkyzb_cxZzxkYzbIndex|xtgl\/(?:index_initMenu|login_slogin))\.html$/i,
+    ''
+  )
+  if (/\.(?:html?|jsp|aspx?)$/i.test(root)) {
+    return { ok: false, normalized: '', error: '请填写教务系统根地址，例如 https://jwgl.example.edu.cn/jwglxt' }
+  }
+  return { ok: true, normalized: u.origin + root }
 }
 
 function cleanStr(v: unknown, maxLen = 200): string {
@@ -118,14 +128,14 @@ function sanitizeKklxdmList(raw: unknown): string[] {
   return out
 }
 
-function sanitizeAccountProfiles(raw: unknown, activeAccount: string): string[] {
+export function sanitizeAccountProfiles(raw: unknown, activeAccount: string): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   const pushOne = (val: unknown) => {
     const check = validateAccountScope(val)
     if (!check.ok) return
     const key = check.normalized.toLowerCase()
-    if (!seen.has(key) && out.length < 30) {
+    if (!seen.has(key)) {
       seen.add(key)
       out.push(check.normalized)
     }
@@ -155,7 +165,7 @@ export function sanitizeSettings(
     return { ok: false, error: '设置内容格式无效' }
   }
   const obj = raw as Record<string, unknown>
-  const rawBase = cleanStr(obj.base, 300)
+  const rawBase = String(obj.base ?? '').trim()
   let normalizedBase = ''
   if (rawBase) {
     const baseCheck = validateBaseUrl(rawBase, !!opts?.allowLocalHttp)
@@ -167,7 +177,7 @@ export function sanitizeSettings(
     return { ok: false, error: '请填写教务系统 HTTPS 地址' }
   }
 
-  const rawAccount = cleanStr(obj.accountScope, 64)
+  const rawAccount = String(obj.accountScope ?? '').trim()
   let accountScope = ''
   if (rawAccount) {
     const acctCheck = validateAccountScope(rawAccount)

@@ -111,10 +111,46 @@ async function run(report) {
     })
     const base = 'http://127.0.0.1:' + server.address().port
     await launch()
+    const demoBase = 'https://portal.example.edu/jwglxt'
+    const demoUser = 'offline-demo-11236'
+    const demoPassword = 'offline-fixture-22859'
+    const demo = await page.evaluate(async base => {
+      const api = window.grabberApi
+      return api.saveSettings({ ...await api.getSettings(), base, accountScope: 'demo' })
+    }, demoBase)
+    assert.ok(demo.ok)
+    await page.reload()
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('auto-login-setup').click()
+    await page.getByTestId('auto-login-form').getByText('仅适配NWU，其余高校页面可能无法使用', { exact: true }).waitFor({ state: 'visible' })
+    report.loginNoticeVerified = true
+    await page.getByTestId('login-account').fill(demoUser)
+    await page.getByTestId('login-password').fill(demoPassword)
+    await page.getByTestId('save-login').click()
+    await page.getByTestId('auto-login-form').waitFor({ state: 'hidden' })
+    const demoScope = (await status()).activeScope.scopeId
+    const demoFile = path.join(userData, 'grabber-data', 'sites', demoScope, 'auto-login.json')
+    assert.ok(fs.existsSync(demoFile))
+    const protectedLogin = await app.evaluate(({ safeStorage }, record) => {
+      const result = JSON.parse(safeStorage.decryptString(Buffer.from(record.data, 'base64')))
+      return result.username === 'offline-demo-11236' && result.password === 'offline-fixture-22859'
+    }, JSON.parse(fs.readFileSync(demoFile, 'utf8')))
+    assert.ok(protectedLogin)
+    const publicData = JSON.stringify([await settings(), await status()]) + fs.readFileSync(demoFile, 'utf8')
+    assert.ok(!publicData.includes(demoPassword) && !publicData.includes(demoUser))
+    await page.reload()
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('auto-login-setup').click()
+    await page.getByTestId('forget-login').waitFor()
+    assert.equal(await page.getByTestId('login-password').inputValue(), '')
+    await page.getByTestId('forget-login').click()
+    await page.getByTestId('auto-login-form').waitFor({ state: 'hidden' })
+    assert.ok(!fs.existsSync(demoFile))
+    report.loginStorageVerified = true
     const saved = await page.evaluate(async base => {
       const api = window.grabberApi
       return api.saveSettings({ ...await api.getSettings(), base, accountScope: 'offline_test', intervalSec: 1 })
-    }, base)
+    }, base + '/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default#tab')
     assert.equal(saved.ok, true, '保存测试档案失败')
     await page.reload()
     await page.getByTestId('add-target-btn').click()
@@ -129,6 +165,36 @@ async function run(report) {
       assert.deepEqual(current.targets.map(target => target.kch), ['660001'])
     }
     await verifyScope()
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('new-profile').fill('临时验收')
+    await page.getByTestId('create-profile').click()
+    await until(async () => (await settings()).accountScope === '临时验收', '新建并使用档案')
+    assert.deepEqual((await settings()).targets, [])
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('profile-row').filter({ hasText: 'offline_test' }).getByTestId('use-profile').click()
+    await until(async () => (await settings()).accountScope === 'offline_test', '切回原档案')
+    await verifyScope()
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    await page.getByTestId('profiles-btn').click()
+    const removeTemporary = page.getByTestId('profile-row').filter({ hasText: '临时验收' }).getByTestId('delete-profile')
+    await removeTemporary.click()
+    await page.getByTestId('cancel-profile-delete').click()
+    assert.equal((await settings()).accountProfiles.length, 2)
+    await removeTemporary.click()
+    await page.getByTestId('confirm-profile-delete').click()
+    await until(async () => (await settings()).accountProfiles.length === 1, '删除临时档案')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    await verifyScope()
+    report.profilesVerified = true
+    const repoLink = page.getByTestId('repo-link')
+    assert.equal(await repoLink.getAttribute('href'), 'https://github.com/HHHZZZHHH666/Grabber_for_NWUers')
+    assert.equal(await repoLink.getAttribute('target'), '_blank')
+    assert.ok(await page.getByText('开发不易，球球给作者点个star', { exact: false }).isVisible())
+    const logPanel = await page.locator('.log-panel').boundingBox()
+    assert.ok(logPanel && logPanel.height >= 138)
+    report.logHeight = logPanel.height
     await page.getByTestId('connect-refresh-btn').click()
     await until(async () => {
       const current = await status()
@@ -143,6 +209,14 @@ async function run(report) {
       assert.ok(current.busy && current.mode === 'dry')
     }
     await simulate()
+    const clearSession = page.getByTestId('clear-session-btn')
+    assert.ok(await clearSession.isDisabled())
+    assert.ok(await page.getByTestId('profiles-btn').isDisabled())
+    const blockedDelete = await page.evaluate(base => window.grabberApi.deleteProfile(base, 'offline_test', 'offline_test'), base)
+    assert.equal(blockedDelete.ok, false)
+    const scopeId = (await status()).activeScope.scopeId
+    const blocked = await page.evaluate(id => window.grabberApi.clearSession(id), scopeId)
+    assert.equal(blocked.ok, false)
     await page.getByTestId('stop-btn').click()
     await until(async () => {
       const current = await status()
@@ -152,9 +226,31 @@ async function run(report) {
     await delay(2500)
     assert.deepEqual(counts, stopped, '停止后仍有请求')
     report.stopped = true
+    const scopeDir = path.join(userData, 'grabber-data', 'sites', scopeId)
+    const stateFiles = ['state.json', 'templates.json'].map(name => path.join(scopeDir, name))
+    await clearSession.click()
+    await page.getByTestId('cancel-clear-session').click()
+    await page.getByTestId('cancel-clear-session').waitFor({ state: 'hidden' })
+    assert.ok(stateFiles.every(file => fs.existsSync(file)))
+    await clearSession.click()
+    await page.getByTestId('confirm-clear-session').click()
+    await until(async () => (await status()).connection === 'disconnected', '清除当前登录')
+    assert.ok(stateFiles.every(file => !fs.existsSync(file)))
+    assert.deepEqual((await status()).tabs, [])
+    await verifyScope()
+    assert.deepEqual(counts, stopped, '清除登录时发出了网络请求')
+    report.sessionCleared = true
     await closeWindow()
     await launch()
     await verifyScope()
+    assert.equal((await status()).connection, 'disconnected')
+    await page.getByTestId('connect-refresh-btn').click()
+    await until(async () => {
+      const current = await status()
+      return current.connection === 'authenticated' && !current.busy
+    }, '清除后重新登录')
+    assert.ok(stateFiles.every(file => fs.existsSync(file)))
+    report.reconnected = true
     report.restored = true
     const idle = { ...counts }
     await page.evaluate(() => Promise.all([

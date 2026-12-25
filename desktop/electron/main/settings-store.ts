@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { DesktopSettings, TabScopeMode, TargetRuleInput } from '../shared/types'
-import { DEFAULT_SETTINGS, sanitizeSettings, sanitizeTargetRule } from './validation'
-import { resolveScope, saveJsonAtomic } from './scope-store'
+import { DEFAULT_SETTINGS, sanitizeAccountProfiles, sanitizeSettings, sanitizeTargetRule } from './validation'
+import { computeScopeDir, inspectManualHoldsInDir, MANUAL_HOLDS_FILENAME, normalizeSiteBase, resolveScope, saveJsonAtomic } from './scope-store'
 
 interface ScopeProfileData {
   tabScopeMode: TabScopeMode
@@ -11,6 +11,12 @@ interface ScopeProfileData {
 }
 
 const SCOPE_SETTINGS_FILENAME = 'scope-settings.json'
+const PROFILE_FILES = new Set([SCOPE_SETTINGS_FILENAME, MANUAL_HOLDS_FILENAME, 'state.json', 'templates.json', 'grab.log', 'auto-login.json'])
+
+interface ProfileIndex {
+  bySite: Record<string, string[]>
+  legacy: string[]
+}
 
 function sanitizeScopeData(raw: unknown): ScopeProfileData {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
@@ -55,6 +61,32 @@ export class SettingsStore {
     return this.dataDir
   }
 
+  private readIndex(): ProfileIndex {
+    if (!fs.existsSync(this.filePath)) return { bySite: {}, legacy: [] }
+    const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'))
+    return {
+      bySite: raw.profilesBySite ?? {},
+      legacy: sanitizeAccountProfiles(raw.legacyProfiles ?? raw.accountProfiles, ''),
+    }
+  }
+
+  private namesForSite(index: ProfileIndex, base: string, active: string) {
+    const known = index.bySite[normalizeSiteBase(base)] ?? []
+    const existing = index.legacy.filter(name =>
+      base && fs.existsSync(computeScopeDir(this.dataDir, base, name))
+    )
+    return sanitizeAccountProfiles([...known, ...existing], active)
+  }
+
+  private writeRoot(settings: DesktopSettings, index: ProfileIndex) {
+    const site = normalizeSiteBase(settings.base)
+    if (site) index.bySite[site] = settings.accountProfiles
+    const root = settings.accountScope && site
+      ? { ...settings, tabScopeMode: 'auto', selectedKklxdm: [], targets: [] }
+      : settings
+    saveJsonAtomic(this.filePath, { ...root, profilesBySite: index.bySite, legacyProfiles: index.legacy })
+  }
+
   private getScopeSettingsPath(storageDir: string): string {
     return path.join(storageDir, SCOPE_SETTINGS_FILENAME)
   }
@@ -85,6 +117,7 @@ export class SettingsStore {
         return structuredClone(DEFAULT_SETTINGS)
       }
       const settings = res.settings
+      settings.accountProfiles = this.namesForSite(this.readIndex(), settings.base, settings.accountScope)
       const scope = resolveScope(this.dataDir, settings.base, settings.accountScope)
       if (scope.confirmed && scope.storageDir) {
         const scoped = this.loadScopeData(scope.storageDir)
@@ -102,6 +135,52 @@ export class SettingsStore {
       return settings
     } catch {
       return structuredClone(DEFAULT_SETTINGS)
+    }
+  }
+
+  deleteProfile(base: string, name: string, expectedActive: string) {
+    const current = this.load()
+    if (!base || current.base !== base || current.accountScope !== expectedActive ||
+        !current.accountProfiles.includes(name)) {
+      return { ok: false, error: '站点或档案已变更，请重新打开档案管理。' }
+    }
+    const scope = resolveScope(this.dataDir, base, name)
+    const sites = path.join(this.dataDir, 'sites')
+    const directory = scope.storageDir
+    if (!scope.confirmed || path.dirname(directory) !== sites || !/^[a-f0-9]{16}$/.test(scope.scopeId)) {
+      return { ok: false, error: '档案目录无效。' }
+    }
+    try {
+      const index = this.readIndex()
+      const active = resolveScope(this.dataDir, base, current.accountScope)
+      const scopeChanged = active.scopeId === scope.scopeId
+      const next = { ...current, accountProfiles: current.accountProfiles.filter(item => item !== name) }
+      if (scopeChanged) {
+        next.accountScope = ''
+        next.targets = []
+        next.selectedKklxdm = []
+        next.tabScopeMode = 'auto'
+      }
+      if (fs.existsSync(directory)) {
+        if (fs.lstatSync(sites).isSymbolicLink() || fs.lstatSync(directory).isSymbolicLink() ||
+            fs.realpathSync(directory) !== path.join(fs.realpathSync(sites), scope.scopeId)) {
+          return { ok: false, error: '档案路径异常，已取消删除。' }
+        }
+        const files = fs.readdirSync(directory, { withFileTypes: true })
+        if (files.some(file => !file.isFile() || !PROFILE_FILES.has(file.name))) {
+          return { ok: false, error: '档案中有无法识别的文件，已取消删除。' }
+        }
+        const holds = inspectManualHoldsInDir(directory, false)
+        if (holds.corrupted || holds.holds.length) {
+          return { ok: false, error: '请先使用该档案处理待核对记录，再删除档案。' }
+        }
+        for (const file of files) fs.unlinkSync(path.join(directory, file.name))
+        fs.rmdirSync(directory)
+      }
+      this.writeRoot(next, index)
+      return { ok: true, settings: next, scopeChanged }
+    } catch {
+      return { ok: false, error: '档案未能完整删除，请检查文件占用和目录权限后重试。' }
     }
   }
 
@@ -127,6 +206,9 @@ export class SettingsStore {
     const scopeChanged = prevScope.scopeId !== nextScope.scopeId
 
     try {
+      const index = this.readIndex()
+      next.accountProfiles = this.namesForSite(index, next.base, next.accountScope)
+      next.accountScope = next.accountProfiles.find(name => name.toLowerCase() === next.accountScope.toLowerCase()) ?? next.accountScope
       if (nextScope.confirmed && nextScope.storageDir) {
         if (scopeChanged) {
           const existingScoped = this.loadScopeData(nextScope.storageDir)
@@ -151,16 +233,7 @@ export class SettingsStore {
         })
       }
 
-      // 根配置仅保存通用非敏感偏好与档案索引，确认档案后不在根文件留存某账号专属目标
-      const rootPayload: DesktopSettings = nextScope.confirmed
-        ? {
-            ...next,
-            tabScopeMode: 'auto',
-            selectedKklxdm: [],
-            targets: [],
-          }
-        : next
-      saveJsonAtomic(this.filePath, rootPayload)
+      this.writeRoot(next, index)
       return { ok: true, settings: next, scopeChanged }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)

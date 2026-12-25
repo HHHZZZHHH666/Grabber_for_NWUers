@@ -10,11 +10,20 @@ import type {
 } from '../shared/types'
 
 const api: GrabberDesktopApi = {
+  hasAutoLogin(scopeId) {
+    return ipcRenderer.invoke(IPC_CHANNELS.HAS_AUTO_LOGIN, scopeId)
+  },
+  setAutoLogin(scopeId, input) {
+    return ipcRenderer.invoke(IPC_CHANNELS.SET_AUTO_LOGIN, scopeId, input)
+  },
   getSettings() {
     return ipcRenderer.invoke(IPC_CHANNELS.GET_SETTINGS)
   },
   saveSettings(settings: DesktopSettings) {
     return ipcRenderer.invoke(IPC_CHANNELS.SAVE_SETTINGS, settings)
+  },
+  deleteProfile(base, name, active) {
+    return ipcRenderer.invoke(IPC_CHANNELS.DELETE_PROFILE, base, name, active)
   },
   connect(opts?: { forceLogin?: boolean }) {
     return ipcRenderer.invoke(IPC_CHANNELS.CONNECT, opts ?? {})
@@ -27,6 +36,9 @@ const api: GrabberDesktopApi = {
   },
   stop(reason?: string) {
     return ipcRenderer.invoke(IPC_CHANNELS.STOP, reason)
+  },
+  clearSession(scopeId: string) {
+    return ipcRenderer.invoke(IPC_CHANNELS.CLEAR_SESSION, scopeId)
   },
   clearManualHold(holdId: string) {
     return ipcRenderer.invoke(IPC_CHANNELS.CLEAR_MANUAL_HOLD, holdId)

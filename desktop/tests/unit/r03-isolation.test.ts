@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { SettingsStore } from '../../electron/main/settings-store'
 import { TaskController } from '../../electron/main/task-controller'
 import type { ManagedWorkerHandle } from '../../electron/main/task-controller'
-import { DEFAULT_SETTINGS } from '../../electron/main/validation'
+import { buildCoreConfig, DEFAULT_SETTINGS, validateBaseUrl } from '../../electron/main/validation'
 import type { DesktopSettings, LogEntry, StatusEvent } from '../../electron/shared/types'
 
 const require = createRequire(import.meta.url)
@@ -94,6 +94,132 @@ async function startMockSite(siteTag: string, tabName: string, kch: string) {
 }
 
 describe('R03: Site and account scope isolation through desktop entrypoints', () => {
+  it('档案按站点保留，删除当前档案后不自动登录其他账号', () => {
+    const dataDir = makeTempDir()
+    const store = new SettingsStore(dataDir)
+    const base = 'https://first.example.edu.cn/jwglxt'
+    const other = 'https://other.example.edu.cn/jwglxt'
+    const select = (site: string, name: string) => {
+      const result = store.save({ ...store.load(), base: site, accountScope: name })
+      expect(result.ok).toBe(true)
+      return result.settings!
+    }
+    select(base, 'A')
+    expect(store.save({ ...store.load(), targets: [{ id: 'one', kw: '示例课' }] }).ok).toBe(true)
+    expect(select(base, 'B').targets).toEqual([])
+    expect(select(other, 'A').accountProfiles).toEqual(['A'])
+    expect(select(base, 'a').accountProfiles).toEqual(['A', 'B'])
+    expect(store.load().targets[0].kw).toBe('示例课')
+    expect(store.deleteProfile(base, 'A', 'B').ok).toBe(false)
+    expect(store.deleteProfile(other, 'A', 'A').ok).toBe(false)
+    expect(store.deleteProfile(base, '../A', 'A').ok).toBe(false)
+    expect(store.deleteProfile(base, 'A', 'A').ok).toBe(true)
+    expect(new SettingsStore(dataDir).load()).toMatchObject({ accountScope: '', accountProfiles: ['B'], targets: [] })
+    expect(fs.existsSync(grab.computeScopeDir(dataDir, base, 'A'))).toBe(false)
+    expect(fs.existsSync(grab.computeScopeDir(dataDir, other, 'A'))).toBe(true)
+    select(base, 'B')
+    expect(store.deleteProfile(base, 'B', 'B').ok).toBe(true)
+    expect(store.load().accountProfiles).toEqual([])
+    expect(select(base, 'A').targets).toEqual([])
+  })
+
+  it('删除非当前档案前检查待核对记录和未知文件，保留使用中的档案', () => {
+    const dataDir = makeTempDir()
+    const store = new SettingsStore(dataDir)
+    const base = 'https://first.example.edu.cn'
+    const initial = { ...DEFAULT_SETTINGS, base, accountScope: 'old' }
+    store.save(initial)
+    const dir = grab.computeScopeDir(dataDir, base, 'old')
+    const holdFile = path.join(dir, 'manual-holds.json')
+    const extra = path.join(dir, 'private.txt')
+    fs.writeFileSync(path.join(dir, 'state.json'), '{}')
+    fs.writeFileSync(holdFile, JSON.stringify({ version: 1, holds: [{ holdId: 'H', kch: '123', status: 'manual_hold' }] }))
+    store.save({ ...initial, accountScope: 'new' })
+    expect(store.deleteProfile(base, 'old', 'new').ok).toBe(false)
+    fs.writeFileSync(holdFile, 'bad JSON')
+    expect(store.deleteProfile(base, 'old', 'new').ok).toBe(false)
+    fs.writeFileSync(holdFile, '{"version":1,"holds":[]}')
+    fs.writeFileSync(extra, 'preserve')
+    expect(store.deleteProfile(base, 'old', 'new').ok).toBe(false)
+    expect(fs.readFileSync(extra, 'utf8')).toBe('preserve')
+    fs.unlinkSync(extra)
+    expect(store.deleteProfile(base, 'old', 'new').ok).toBe(true)
+    expect(store.load()).toMatchObject({ accountScope: 'new', accountProfiles: ['new'] })
+    expect(fs.existsSync(dir)).toBe(false)
+  })
+
+  it('只清理当前站点与档案的登录缓存，拒绝未确认档案及过期确认', () => {
+    const dataDir = makeTempDir()
+    const controller = new TaskController({
+      getDataDir: () => dataDir,
+      createWorker: () => { throw new Error('清除登录不应启动任务') },
+      onLog: () => {},
+      onStatus: () => {},
+    })
+    expect(controller.clearSession('').ok).toBe(false)
+    const base = 'https://jwgl.example.edu.cn/jwglxt'
+    const current = { ...DEFAULT_SETTINGS, base, accountScope: 'first' }
+    const other = { ...current, accountScope: 'second' }
+    const dirs = [current, other, { ...current, base: 'https://other.example.edu.cn' }]
+      .map(profile => grab.computeScopeDir(dataDir, profile.base, profile.accountScope))
+    for (const dir of dirs) {
+      fs.mkdirSync(dir, { recursive: true })
+      for (const file of ['state.json', 'templates.json', 'scope-settings.json', 'grab.log', 'manual-holds.json']) {
+        fs.writeFileSync(path.join(dir, file), file === 'manual-holds.json' ? '{"version":1,"holds":[]}' : '{}')
+      }
+    }
+    const first = controller.syncScope(current)
+    controller.syncScope(other)
+    expect(controller.clearSession(first.scopeId).ok).toBe(false)
+    controller.syncScope(current)
+    expect(controller.clearSession(first.scopeId).ok).toBe(true)
+    expect(controller.getSnapshot()).toMatchObject({ mode: 'dry', connection: 'disconnected', tabs: [], activeScope: first })
+    expect(controller.clearSession(first.scopeId).ok).toBe(true)
+    for (const dir of dirs) {
+      for (const file of ['state.json', 'templates.json']) {
+        expect(fs.existsSync(path.join(dir, file))).toBe(dir !== dirs[0])
+      }
+      expect(fs.readFileSync(path.join(dir, 'manual-holds.json'), 'utf8')).toBe('{"version":1,"holds":[]}')
+      expect(fs.existsSync(path.join(dir, 'scope-settings.json'))).toBe(true)
+      expect(fs.existsSync(path.join(dir, 'grab.log'))).toBe(true)
+    }
+  })
+
+  it('保存完整选课链接后，重启与模拟查询都使用同一根地址', () => {
+    const store = new SettingsStore(makeTempDir())
+    const root = 'https://jwgl.example.edu.cn:8443/jwglxt'
+    const page = root + DEFAULT_SETTINGS.indexPath + '?gnmkdm=N253512&layout=default#tab'
+    const result = store.save({ ...DEFAULT_SETTINGS, accountScope: 'test', base: page })
+    expect(result.ok).toBe(true)
+    expect(JSON.parse(fs.readFileSync(store.getFilePath(), 'utf8')).base).toBe(root)
+    const loaded = store.load()
+    expect(loaded.base).toBe(root)
+    const run = buildCoreConfig(loaded, { mode: 'dry', autoDropOnConflict: false })
+    expect(run.cfg?.base).toBe(root)
+    expect(run.cfg?.indexPath).toBe(DEFAULT_SETTINGS.indexPath)
+  })
+
+  it('旧配置含选课页参数时直接读取正确站点的档案', () => {
+    const store = new SettingsStore(makeTempDir())
+    const base = 'https://jwgl.example.edu.cn/jwglxt'
+    const saved = store.save({ ...DEFAULT_SETTINGS, base, accountScope: 'test', targets: [{ id: 'sample', kw: '模拟课' }] })
+    expect(saved.ok).toBe(true)
+    const config = JSON.parse(fs.readFileSync(store.getFilePath(), 'utf8'))
+    config.base = base + DEFAULT_SETTINGS.indexPath + '?gnmkdm=N253512#panel'
+    fs.writeFileSync(store.getFilePath(), JSON.stringify(config))
+    expect(store.load()).toMatchObject({ base, targets: [{ kw: '模拟课' }] })
+  })
+
+  it('只识别已知页面，保持协议限制与自定义路径', () => {
+    const root = 'https://jwgl.example.edu.cn/custom'
+    for (const suffix of ['/xtgl/login_slogin.html', '/xtgl/index_initMenu.html?x=1', '/?a=1#panel']) {
+      expect(validateBaseUrl(root + suffix).normalized).toBe(root)
+    }
+    expect(validateBaseUrl(root + '/unknown.html').ok).toBe(false)
+    expect(validateBaseUrl('https://user:example@jwgl.example.edu.cn/').ok).toBe(false)
+    expect(validateBaseUrl('http://jwgl.example.edu.cn' + DEFAULT_SETTINGS.indexPath).ok).toBe(false)
+  })
+
   it('R03-01: blocks connect, refreshTabs, and start when accountScope is unconfirmed or reserved "default"', async () => {
     const worker = new FakeWorker()
     const controller = new TaskController({

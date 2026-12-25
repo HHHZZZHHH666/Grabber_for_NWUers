@@ -4,6 +4,7 @@ node_modules/
 # 运行时生成 / 敏感文件（勿提交）
 config.json
 state.json
+auto-login.json
 templates.json
 *.log
 

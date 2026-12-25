@@ -19,6 +19,7 @@ const unpackedDir = path.join(releaseDir, 'win-unpacked')
 const FORBIDDEN_BASENAMES = new Set([
   'config.json',
   'state.json',
+  'auto-login.json',
   'templates.json',
   'manual-holds.json',
   'desktop-settings.json',

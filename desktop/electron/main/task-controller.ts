@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import type {
   ClearManualHoldResult,
   ConnectResult,
@@ -308,6 +310,37 @@ export class TaskController {
       }
     }
     return null
+  }
+
+  clearSession(scopeId: string) {
+    if (this.hasUnconfirmedWorker() || this.activeRun || this.snapshot.busy || this.snapshot.phase === 'stopping') {
+      return { ok: false, error: '请先停止当前任务，等待清理完成后再清除登录状态。' }
+    }
+    const scope = this.activeResolvedScope
+    if (!scope?.confirmed || !scope.storageDir || scope.scopeId !== scopeId) {
+      return { ok: false, error: '当前档案已变更或尚未确认，请重新选择。' }
+    }
+    try {
+      fs.rmSync(path.join(scope.storageDir, 'state.json'), { force: true })
+    } catch {
+      return { ok: false, error: '无法清除登录状态，请检查档案目录的写入权限。' }
+    }
+    let error = ''
+    try {
+      fs.rmSync(path.join(scope.storageDir, 'templates.json'), { force: true })
+    } catch {
+      error = '登录状态已清除，但查询缓存清理失败，请检查文件占用后重试。'
+    }
+    this.snapshot = {
+      ...createInitialSnapshot(),
+      activeScope: this.snapshot.activeScope,
+      manualHolds: this.snapshot.manualHolds,
+      pendingManualHold: this.snapshot.pendingManualHold,
+      manualHoldStorageError: this.snapshot.manualHoldStorageError,
+      logs: this.snapshot.logs,
+    }
+    this.emitStatus('session_cleared', 'session')
+    return { ok: !error, error, snapshot: this.getSnapshot() }
   }
 
   async clearManualHold(holdId: string): Promise<ClearManualHoldResult> {

@@ -1049,6 +1049,17 @@ async function autoFillLogin(page, isPubKeyReady) {
   if (!user && !pass) return;
   try {
     await page.waitForLoadState('domcontentloaded', { timeout: 15000 });
+    var loginPath = cfg.base + '/xtgl/login_slogin.html';
+    var expected = new URL(loginPath);
+    function onLoginPage() {
+      var current = new URL(page.url());
+      return !state.stopped && current.protocol === 'https:' && current.origin === expected.origin &&
+        current.pathname === expected.pathname && !current.username && !current.password;
+    }
+    if (!onLoginPage()) {
+      if (new URL(page.url()).origin !== expected.origin) log('已跳转到其他站点，请在浏览器中手动登录。', 'warn');
+      return;
+    }
     // NWU 登录页 body 初始 display:none，等 login.js ready 执行 $("body").show() 后 #yhm 才可见
     try {
       await page.waitForSelector('#yhm', { state: 'visible', timeout: 10000 });
@@ -1057,7 +1068,9 @@ async function autoFillLogin(page, isPubKeyReady) {
       return;
     }
 
+    if (!onLoginPage()) return;
     var filled = await page.evaluate(function (creds) {
+      if (location.origin + location.pathname !== creds.loginPath) return null;
       function find(selectors) {
         for (var i = 0; i < selectors.length; i++) {
           var el = document.querySelector(selectors[i]);
@@ -1069,59 +1082,82 @@ async function autoFillLogin(page, isPubKeyReady) {
         try { el.focus(); } catch (e) {}
         if (isPwd) { try { el.type = 'password'; } catch (e) {} }
         el.value = v;
-        ['input', 'change'].forEach(function (evName) {
+        for (var evName of ['input', 'change']) {
           try {
             var evt = document.createEvent('HTMLEvents');
             evt.initEvent(evName, true, true);
             el.dispatchEvent(evt);
           } catch (e) {}
-        });
+        }
       }
       var un = find(['#yhm', 'input[name="yhm"]', 'input[placeholder*="用户名"]', 'input[placeholder*="账号"]']);
       var pw = find(['#mm', 'input.form-control[name="mm"]', 'input[type="password"]:not(#hidMm)']);
+      if (!un || !pw || !un.form || un.form !== pw.form || new URL(un.form.action, location.href).origin !== location.origin) return null;
+      var form = un.form;
+      function markAttempt() { form.grabberLoginAttempted = true; }
+      form.addEventListener('submit', markAttempt, { capture: true, once: true });
+      form.addEventListener('click', function (event) {
+        if (event.target.closest('#dl, button, input[type="submit"], input[value*="登录"]')) markAttempt();
+      }, true);
       if (creds.u && un) setVal(un, creds.u, false);
       if (creds.p && pw) setVal(pw, creds.p, true);
       return { user: !!(creds.u && un), pass: !!(creds.p && pw) };
-    }, { u: String(user || ''), p: String(pass || '') });
+    }, { u: String(user || ''), p: String(pass || ''), loginPath: loginPath });
+    if (!filled) {
+      log('未识别到本站登录表单，请手动登录。', 'warn');
+      return;
+    }
     log('登录表单自动填充: 用户名' + (filled.user ? '✓' : '✗') + ' 密码' + (filled.pass ? '✓' : '✗'),
         filled.user && filled.pass ? 'ok' : 'warn');
 
     // 等待正方 RSA 公钥接口 (/xtgl/login_getPublicKey.html) 返回并完成赋值
     if (typeof isPubKeyReady === 'function') {
       var waitEnd = Date.now() + 4000;
-      while (!isPubKeyReady() && Date.now() < waitEnd) {
+      while (!state.stopped && !isPubKeyReady() && Date.now() < waitEnd) {
         await params.sleep(100);
       }
       await params.sleep(100);
     }
 
-    var hasCap = await page.evaluate(function () {
-      var el = document.querySelector('#yzm, input[name*="yzm"], input[placeholder*="验证码"]');
-      if (!el) return false;
-      var style = window.getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && el.offsetParent !== null;
-    });
-    if (hasCap) {
-      log('检测到可见验证码，请在浏览器里填验证码后点登录', 'warn');
-    } else if (filled.user && filled.pass) {
-      var clicked = await page.evaluate(function () {
-        var el = document.querySelector('#dl, input[value*="登录"]');
+    if (filled.user && filled.pass && onLoginPage()) {
+      var tryLogin = function (trustedPath) {
+        if (location.origin + location.pathname !== trustedPath) return false;
+        var form = document.querySelector('#yhm')?.form;
+        if (!form || new URL(form.action, location.href).origin !== location.origin) return false;
+        if (form.grabberLoginAttempted) return 'attempted';
+        var checks = document.querySelectorAll('#yzm, input[name*="yzm"], input[placeholder*="验证码"], input[autocomplete="one-time-code"], iframe[src*="captcha"], [id*="captcha"]');
+        for (var index = 0; index < checks.length; index++) {
+          var field = checks[index];
+          if (field.getClientRects().length > 0 && window.getComputedStyle(field).visibility !== 'hidden') return 'challenge';
+        }
+        var el = form.querySelector('#dl') || form.querySelector('input[type="submit"][value*="登录"], input[type="button"][value*="登录"]');
         if (!el) {
-          var btns = document.querySelectorAll('button, a');
+          var btns = form.querySelectorAll('button, a');
           for (var i = 0; i < btns.length; i++) {
             var txt = String(btns[i].textContent || '').replace(/\s+/g, '');
             if (txt === '登录') { el = btns[i]; break; }
           }
         }
-        if (!el) return false;
+        if (!el || el.disabled || !el.getClientRects().length) return 'waiting';
+        if ((el.form && el.form !== form) || (el.hasAttribute('formaction') && new URL(el.formAction).origin !== location.origin)) return false;
         el.click();
         return true;
-      });
-      if (clicked) log('已自动点击登录按钮（若弹出验证码，手动补填即可）', 'info');
-      else log('找不到登录按钮，请手动点登录', 'warn');
+      };
+      var buttonDeadline = Date.now() + 2000;
+      var clicked = await page.evaluate(tryLogin, loginPath);
+      while (clicked === 'waiting' && Date.now() < buttonDeadline) {
+        await params.sleep(100);
+        if (!onLoginPage()) return;
+        clicked = await page.evaluate(tryLogin, loginPath);
+      }
+      if (clicked === 'attempted') return;
+      if (clicked === 'challenge') log('需要额外验证，请在浏览器中完成验证并登录。', 'warn');
+      else if (clicked === true) log('已自动点击登录按钮（若弹出验证码，手动补填即可）', 'info');
+      else if (clicked === 'waiting') log('登录按钮尚不可用，请在浏览器中手动登录。', 'warn');
+      else log('登录表单或提交地址已变化，请核对页面后手动登录。', 'warn');
     }
   } catch (e) {
-    log('自动填充登录表单失败（忽略，手动填即可）: ' + e.message, 'warn');
+    if (!state.stopped) log('自动登录未完成，请在浏览器中手动登录。', 'warn');
   }
 }
 
@@ -1264,7 +1300,9 @@ async function doLogin(loginOpts) {
   emitEvent('login', { status: 'waiting', message: '已请求打开浏览器进行登录' });
   log('== 需要登录 ==', 'info');
   log('即将弹出浏览器打开选课页（注意：重新登录可能会使本机 Chrome 中的同一账号下线）。', 'info');
-  if (cfg.login && cfg.login.username) {
+  if (cfg.loginUnavailable) {
+    log('已保存的登录信息不可用，请手动登录并在档案管理中重新设置。', 'warn');
+  } else if (cfg.login && cfg.login.username) {
     log('已配置账号，将尝试自动填充登录表单。', 'info');
   } else {
     log('未配置预设账号，请在弹出窗口手动登录。', 'info');

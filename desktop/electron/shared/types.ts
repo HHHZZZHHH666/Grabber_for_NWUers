@@ -158,6 +158,7 @@ export interface StatusEvent {
 }
 
 export interface SaveSettingsResult {
+  scopeChanged?: boolean
   ok: boolean
   settings?: DesktopSettings
   error?: string
@@ -213,12 +214,16 @@ export interface AppMetaInfo {
 }
 
 export interface GrabberDesktopApi {
+  hasAutoLogin(scopeId: string): Promise<boolean>
+  setAutoLogin(scopeId: string, input: { username: string; password: string } | null): Promise<{ ok: boolean; error?: string }>
   getSettings(): Promise<DesktopSettings>
   saveSettings(settings: DesktopSettings): Promise<SaveSettingsResult>
+  deleteProfile(base: string, name: string, active: string): Promise<SaveSettingsResult>
   connect(opts?: { forceLogin?: boolean }): Promise<ConnectResult>
   refreshTabs(opts?: { allowLogin?: boolean; forceLogin?: boolean }): Promise<RefreshTabsResult>
   start(params: StartRunParams): Promise<StartRunResult>
   stop(reason?: string): Promise<StopRunResult>
+  clearSession(scopeId: string): Promise<{ ok: boolean; error?: string; snapshot?: StatusSnapshot }>
   clearManualHold(holdId: string): Promise<ClearManualHoldResult>
   getStatus(): Promise<StatusSnapshot>
   getAppMeta(): Promise<AppMetaInfo>
@@ -227,12 +232,16 @@ export interface GrabberDesktopApi {
 }
 
 export const IPC_CHANNELS = {
+  HAS_AUTO_LOGIN: 'grabber:hasAutoLogin',
+  SET_AUTO_LOGIN: 'grabber:setAutoLogin',
   GET_SETTINGS: 'grabber:getSettings',
   SAVE_SETTINGS: 'grabber:saveSettings',
+  DELETE_PROFILE: 'grabber:deleteProfile',
   CONNECT: 'grabber:connect',
   REFRESH_TABS: 'grabber:refreshTabs',
   START: 'grabber:start',
   STOP: 'grabber:stop',
+  CLEAR_SESSION: 'grabber:clearSession',
   CLEAR_MANUAL_HOLD: 'grabber:clearManualHold',
   GET_STATUS: 'grabber:getStatus',
   GET_APP_META: 'grabber:getAppMeta',

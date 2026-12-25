@@ -125,7 +125,68 @@ const noticeMessage = ref<{ type: 'info' | 'success' | 'warning' | 'error'; text
 const showTargetModal = ref(false)
 const editingRule = ref<TargetRuleInput | null>(null)
 const showSettingsModal = ref(false)
+const showProfiles = ref(false)
+const showLoginSetup = ref(false)
+const autoLoginEnabled = ref(false)
+const loginAccount = ref('')
+const loginPassword = ref('')
+const loginError = ref('')
+const loginSaving = ref(false)
+const loginScopeId = ref('')
+
+function resetLoginInputs() {
+  loginAccount.value = ''
+  loginPassword.value = ''
+  loginError.value = ''
+}
+
+watch(() => status.value.activeScope.scopeId, async scopeId => {
+  resetLoginInputs()
+  showLoginSetup.value = false
+  autoLoginEnabled.value = false
+  if (!scopeId) return
+  const enabled = await resolveApi().hasAutoLogin(scopeId).catch(() => false)
+  if (scopeId === status.value.activeScope.scopeId) autoLoginEnabled.value = enabled
+})
+
+function openLoginSetup() {
+  resetLoginInputs()
+  loginScopeId.value = status.value.activeScope.scopeId
+  showProfiles.value = false
+  showLoginSetup.value = true
+}
+
+async function updateAutoLogin(enable: boolean) {
+  if (isBusy.value || loginSaving.value || loginScopeId.value !== status.value.activeScope.scopeId) return
+  loginSaving.value = true
+  loginError.value = ''
+  try {
+    const input = enable ? { username: loginAccount.value.trim(), password: loginPassword.value } : null
+    loginPassword.value = ''
+    const result = await resolveApi().setAutoLogin(loginScopeId.value, input)
+    if (!result.ok) {
+      loginError.value = result.error || '无法更新自动登录'
+      return
+    }
+    autoLoginEnabled.value = enable
+    showLoginSetup.value = false
+    resetLoginInputs()
+    runMode.value = 'dry'
+    autoDropOnConflict.value = false
+    setNotice('success', enable ? '已启用自动登录，下次启动时自动连接当前档案。' : '已关闭自动登录，清除了该档案的账号、密码和会话。')
+  } catch {
+    loginError.value = '无法保存，请检查当前档案后重试。'
+  } finally {
+    loginSaving.value = false
+  }
+}
+const newProfile = ref('')
+const profileError = ref('')
+const profileBusy = ref(false)
+const pendingDeletion = ref<{ base: string; name: string; active: string } | null>(null)
 const showLiveConfirm = ref(false)
+const clearingScope = ref<StatusSnapshot['activeScope'] | null>(null)
+const clearingSession = ref(false)
 const quickAccountInput = ref('')
 const releasingHold = ref<ManualHoldRecord | null>(null)
 
@@ -187,7 +248,7 @@ const connectBtnLabel = computed(() => {
   if (status.value.operation === 'refreshTabs') return '刷新中…'
   if (status.value.connection === 'authenticated') return '刷新分项'
   if (status.value.connection === 'waiting_open') return '刷新分项'
-  return '使用浏览器登录'
+  return autoLoginEnabled.value ? '自动登录' : '使用浏览器登录'
 })
 
 const liveQuerySummary = computed(() => {
@@ -302,6 +363,57 @@ async function handleDeleteTarget(rule: TargetRuleInput) {
   setNotice('info', `已删除目标课程「${formatCourseLabel(rule).primary}」`)
 }
 
+function openProfiles() {
+  newProfile.value = ''
+  profileError.value = ''
+  pendingDeletion.value = null
+  showProfiles.value = true
+}
+
+async function selectProfile(name: string, create = false) {
+  if (profileBusy.value || isBusy.value) return
+  const trimmed = name.trim()
+  if (!trimmed) return
+  if (create && settings.value.accountProfiles.some(item => item.toLowerCase() === trimmed.toLowerCase())) {
+    profileError.value = '档案已存在，请直接选择使用。'
+    return
+  }
+  profileBusy.value = true
+  try {
+    if (await handleSwitchAccount(trimmed)) showProfiles.value = false
+    else profileError.value = noticeMessage.value?.text || '切换档案失败'
+  } finally {
+    profileBusy.value = false
+  }
+}
+
+async function confirmDeleteProfile() {
+  const pending = pendingDeletion.value
+  if (!pending || isBusy.value || profileBusy.value) return
+  profileBusy.value = true
+  profileError.value = ''
+  try {
+    const result = await resolveApi().deleteProfile(pending.base, pending.name, pending.active)
+    if (!result.ok || !result.settings) {
+      profileError.value = result.error || '删除失败'
+      return
+    }
+    settings.value = clonePlain(result.settings)
+    if (result.scopeChanged) {
+      quickAccountInput.value = ''
+      visibleLogs.value = []
+      runMode.value = 'dry'
+      autoDropOnConflict.value = false
+    }
+    pendingDeletion.value = null
+    setNotice('success', '已删除本地档案「' + pending.name + '」')
+  } catch {
+    profileError.value = '无法确认删除结果，请重新打开程序核对。'
+  } finally {
+    profileBusy.value = false
+  }
+}
+
 async function handleSwitchAccount(nextAccount: string) {
   if (isBusy.value) return
   const trimmed = nextAccount.trim()
@@ -316,6 +428,7 @@ async function handleSwitchAccount(nextAccount: string) {
     autoDropOnConflict.value = false
     setNotice('info', `已切换至本地账号档案「${trimmed}」，请重新验证登录并确保浏览器账号一致`)
   }
+  return ok
 }
 
 async function handleQuickAccountConfirm() {
@@ -330,6 +443,27 @@ async function handleQuickAccountConfirm() {
 async function handleSaveSettings(payload: { settings: DesktopSettings; autoDropOnConflict: boolean }) {
   autoDropOnConflict.value = payload.autoDropOnConflict
   await persistSettings(payload.settings, false)
+}
+
+async function confirmClearSession() {
+  const scope = clearingScope.value
+  if (!scope || clearingSession.value || isBusy.value) return
+  clearingSession.value = true
+  try {
+    const result = await resolveApi().clearSession(scope.scopeId)
+    if (result.snapshot) {
+      status.value = result.snapshot
+      runMode.value = 'dry'
+      autoDropOnConflict.value = false
+    }
+    if (result.ok) setNotice('success', '已清除当前档案的本地登录状态，下次使用时请重新登录。')
+    else setNotice('error', result.error || '登录状态清理失败')
+  } catch {
+    setNotice('error', '无法确认清理结果，请检查当前档案后重试。')
+  } finally {
+    clearingSession.value = false
+    clearingScope.value = null
+  }
 }
 
 async function handleConnectOrRefresh(forceLogin = false) {
@@ -553,6 +687,11 @@ onUnmounted(() => {
                 {{ prof }}
               </option>
             </select>
+            <NButton
+              size="small" secondary data-testid="profiles-btn"
+              :disabled="isBusy || isStopping || !!status.unconfirmedWorkerExit"
+              @click="openProfiles"
+            >档案管理</NButton>
           </div>
 
           <NTag
@@ -586,6 +725,15 @@ onUnmounted(() => {
             重新登录
           </NButton>
 
+          <NButton
+            size="small"
+            quaternary
+            data-testid="clear-session-btn"
+            :disabled="isBusy || isStopping || !status.activeScope.confirmed || !!status.unconfirmedWorkerExit || clearingSession"
+            @click="clearingScope = status.activeScope"
+          >
+            清除登录
+          </NButton>
           <NButton size="small" data-testid="settings-btn" @click="showSettingsModal = true">
             设置
           </NButton>
@@ -615,7 +763,7 @@ onUnmounted(() => {
           >
             <div class="inline-alert inline-alert-wrap">
               <span>
-                尚未确认当前本地账号档案（仅用于隔离不同站点/账号的会话、模板与待核对记录，不保存密码；请确保浏览器登录账号与所选档案一致）。
+                请确认当前本地账号档案，并确保浏览器登录账号与所选档案一致。
                 <template v-if="status.activeScope?.legacyDefaultExists">
                   检测到旧默认目录数据，已原样保留不自动归属新账号。
                 </template>
@@ -1059,6 +1207,109 @@ onUnmounted(() => {
           </div>
         </section>
       </main>
+      <footer class="repo-footer">
+        <a
+          data-testid="repo-link"
+          href="https://github.com/HHHZZZHHH666/Grabber_for_NWUers"
+          target="_blank"
+          rel="noopener noreferrer"
+        >仓库源码 · github.com/HHHZZZHHH666/Grabber_for_NWUers ↗</a>
+        <span><span class="repo-star" aria-hidden="true">★</span> 开发不易，球球给作者点个star</span>
+      </footer>
+
+      <NModal
+        :show="!!clearingScope"
+        preset="card"
+        title="清除当前档案的登录状态？"
+        style="width: 460px; max-width: 92vw"
+        :mask-closable="!clearingSession"
+        :close-on-esc="!clearingSession"
+        @update:show="(visible) => { if (!visible && !clearingSession) clearingScope = null }"
+      >
+        <div v-if="clearingScope" class="release-hold-body">
+          <strong>{{ clearingScope.accountScope }} · {{ clearingScope.base }}</strong>
+          <p>仅清除该档案在本机的登录状态和查询缓存。保留目标课程、待核对记录和其他档案。不会退出学校网页或退课。</p>
+          <p v-if="autoLoginEnabled">自动登录仍会保留。如需移除账号密码，请到「档案管理」关闭自动登录。</p>
+          <NSpace justify="end">
+            <NButton :disabled="clearingSession" data-testid="cancel-clear-session" @click="clearingScope = null">取消</NButton>
+            <NButton type="error" :loading="clearingSession" :disabled="isBusy" data-testid="confirm-clear-session" @click="confirmClearSession">确认清除</NButton>
+          </NSpace>
+        </div>
+      </NModal>
+
+      <NModal
+        v-model:show="showProfiles" preset="card"
+        :title="pendingDeletion ? '确认删除本地档案？' : '档案管理'"
+        style="width: 510px; max-width: 94vw"
+        :mask-closable="!profileBusy" :close-on-esc="!profileBusy" :closable="!profileBusy"
+      >
+        <div class="profile-body" data-testid="profiles-panel">
+          <NAlert v-if="profileError" type="error" :bordered="false">{{ profileError }}</NAlert>
+          <template v-if="pendingDeletion">
+            <strong>{{ pendingDeletion.name }} · {{ pendingDeletion.base }}</strong>
+            <div>将永久删除这个档案的自动登录信息、登录状态、查询缓存、目标课程、分项设置和本地日志。其他档案和教务系统的已选课程不会受到影响。</div>
+            <div v-if="pendingDeletion.active === pendingDeletion.name">删除后请自行选择或新建档案。</div>
+            <NSpace justify="end">
+              <NButton data-testid="cancel-profile-delete" :disabled="profileBusy" @click="pendingDeletion = null; profileError = ''">取消</NButton>
+              <NButton data-testid="confirm-profile-delete" type="error" :disabled="isBusy" :loading="profileBusy" @click="confirmDeleteProfile">永久删除</NButton>
+            </NSpace>
+          </template>
+          <template v-else-if="hasValidBase">
+            <div class="profile-site">{{ settings.base }}</div>
+            <div class="profile-list">
+              <div v-for="name in settings.accountProfiles" :key="name" class="profile-row" data-testid="profile-row">
+                <strong>{{ name }}</strong>
+                <NButton
+                  v-if="name === settings.accountScope" size="small" secondary
+                  data-testid="auto-login-setup" :disabled="profileBusy || isBusy" @click="openLoginSetup"
+                >{{ autoLoginEnabled ? '自动登录已开' : '自动登录' }}</NButton>
+                <NTag v-if="name === settings.accountScope" size="small" type="success" :bordered="false">使用中</NTag>
+                <NButton v-else size="small" secondary type="primary" data-testid="use-profile" :disabled="profileBusy || isBusy" @click="selectProfile(name)">使用</NButton>
+                <NButton
+                  size="small" quaternary type="error" data-testid="delete-profile"
+                  :disabled="profileBusy || isBusy"
+                  @click="profileError = ''; pendingDeletion = { base: settings.base, name, active: settings.accountScope }"
+                >删除</NButton>
+              </div>
+              <p v-if="!settings.accountProfiles.length">这个站点还没有档案。请先创建一个。</p>
+            </div>
+            <form class="profile-row" @submit.prevent="selectProfile(newProfile, true)">
+              <input v-model="newProfile" maxlength="64" class="quick-account-input" aria-label="新档案名称" data-testid="new-profile" placeholder="新档案名称" :disabled="profileBusy || isBusy" @input="profileError = ''" />
+              <NButton attr-type="submit" type="primary" size="small" :disabled="!newProfile.trim() || profileBusy || isBusy" data-testid="create-profile">新建并使用</NButton>
+            </form>
+            <div class="profile-help">切换后保留原档案，下次启动自动使用上次选择的档案。登录时请核对学校账号。</div>
+          </template>
+          <template v-else>
+            <div>请先在设置中填写教务系统地址和首个档案名。</div>
+            <NButton type="primary" @click="showProfiles = false; showSettingsModal = true">打开设置</NButton>
+          </template>
+        </div>
+      </NModal>
+
+      <NModal
+        :show="showLoginSetup" preset="card" title="自动登录"
+        style="width: 465px; max-width: 94vw"
+        :mask-closable="!loginSaving" :close-on-esc="!loginSaving" :closable="!loginSaving"
+        @update:show="(visible) => { if (!visible) { resetLoginInputs(); showLoginSetup = false } }"
+      >
+        <form class="profile-body" data-testid="auto-login-form" autocomplete="off" @submit.prevent="updateAutoLogin(true)">
+          <div><strong>{{ settings.accountScope }}</strong> · {{ settings.base }}</div>
+          <NAlert type="warning" :bordered="false">仅适配NWU，其余高校页面可能无法使用</NAlert>
+          <div class="profile-help">请核对学校地址。仅在自己的 Windows 账户上启用。账号和密码加密保存在本机，使用同一 Windows 账户的人可以使用此登录。</div>
+          <NAlert v-if="loginError" type="error" :bordered="false">{{ loginError }}</NAlert>
+          <label class="login-field">教务账号
+            <input v-model="loginAccount" maxlength="128" required autocomplete="off" data-testid="login-account" placeholder="请输入本档案对应的账号" />
+          </label>
+          <label class="login-field">密码
+            <input v-model="loginPassword" type="password" maxlength="512" required autocomplete="new-password" data-testid="login-password" placeholder="不会回显已保存的密码" />
+          </label>
+          <div class="profile-help">保存后会清除旧会话。启动程序时自动登录当前档案，不会自动选课。遇到验证码或统一身份认证请按学校提示操作。</div>
+          <NSpace justify="end">
+            <NButton v-if="autoLoginEnabled" attr-type="button" data-testid="forget-login" type="error" secondary :disabled="isBusy || loginSaving" @click="updateAutoLogin(false)">关闭并移除账号密码</NButton>
+            <NButton attr-type="submit" type="primary" data-testid="save-login" :loading="loginSaving" :disabled="isBusy || !loginAccount.trim() || !loginPassword">{{ autoLoginEnabled ? '更新账号密码' : '保存并启用' }}</NButton>
+          </NSpace>
+        </form>
+      </NModal>
 
       <!-- 添加 / 编辑目标弹窗 -->
       <TargetFormModal
@@ -1171,6 +1422,7 @@ onUnmounted(() => {
 
 .top-actions {
   display: flex;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
@@ -1183,6 +1435,7 @@ onUnmounted(() => {
 }
 
 .account-select {
+  max-width: 120px;
   height: 28px;
   padding: 0 6px;
   font: inherit;
@@ -1192,6 +1445,53 @@ onUnmounted(() => {
   border: 1px solid #cbd5e1;
   border-radius: 6px;
 }
+
+.account-switcher :deep(.n-tag__content) {
+  max-width: 128px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.profile-body {
+  display: grid;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+
+.profile-site, .profile-help {
+  color: #475569;
+  font-size: 13px;
+}
+
+.login-field {
+  display: grid;
+  gap: 6px;
+}
+
+.login-field input {
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.profile-list {
+  max-height: 42vh;
+  overflow: auto;
+  border-block: 1px solid #e5e7eb;
+}
+
+.profile-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 0;
+}
+
+.profile-row + .profile-row { border-top: 1px solid #f1f5f9; }
+.profile-row strong, .profile-row input { flex: 1; min-width: 0; }
+.profile-row input { height: 30px; }
 
 .inline-alert-wrap {
   flex-wrap: wrap;
@@ -1606,11 +1906,46 @@ onUnmounted(() => {
 
 /* 日志区 */
 .log-panel {
-  flex: 0.72 1 115px;
-  min-height: 100px;
+  flex: 1 1 160px;
+  min-height: 138px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.main-body {
+  overflow-y: auto;
+}
+
+.repo-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  padding: 6px 16px;
+  color: #475569;
+  background: white;
+  border-top: 1px solid #e2e8f0;
+  font-size: 12px;
+}
+
+.repo-footer a {
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+.repo-footer a:hover, .repo-footer a:focus-visible {
+  text-decoration: underline;
+}
+
+.repo-star {
+  color: #b45309;
+}
+
+@media (max-width: 960px) {
+  .brand-sub { display: none; }
 }
 
 .log-box {

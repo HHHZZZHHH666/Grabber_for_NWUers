@@ -1,4 +1,6 @@
-import { app, BrowserWindow, ipcMain, shell, utilityProcess } from 'electron'
+import { app, BrowserWindow, ipcMain, safeStorage, shell, utilityProcess } from 'electron'
+import { LoginStore, type LoginInput } from './login-store'
+import { resolveScope } from './scope-store'
 import type { IpcMainInvokeEvent } from 'electron'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -104,6 +106,13 @@ function loadAppMeta(): AppMetaInfo {
   }
 }
 
+const loginStore = new LoginStore(safeStorage)
+
+function currentScope() {
+  const settings = settingsStore!.load()
+  return resolveScope(getAppDataDir(), settings.base, settings.accountScope)
+}
+
 function createElectronWorker(): ManagedWorkerHandle {
   const coreDir = resolveCoreDir()
   const workerScript = resolveWorkerScript()
@@ -117,6 +126,23 @@ function createElectronWorker(): ManagedWorkerHandle {
   })
   return {
     postMessage(message: unknown) {
+      const job = message as { command: string; cfg?: Record<string, unknown>; accountScope?: string; storageDir?: string; allowLogin?: boolean }
+      if (job.cfg && (job.command === 'start' || job.command === 'connect' || (job.command === 'refreshTabs' && job.allowLogin))) {
+        const scope = currentScope()
+        if (scope.confirmed && scope.base === job.cfg.base && scope.accountScope === job.accountScope && scope.storageDir === job.storageDir) {
+          let login: LoginInput | null = null
+          try {
+            login = loginStore.read(scope)
+          } catch {
+            child.postMessage({ ...job, cfg: { ...job.cfg, loginUnavailable: true } })
+            return
+          }
+          if (login) {
+            child.postMessage({ ...job, cfg: { ...job.cfg, login } })
+            return
+          }
+        }
+      }
       child.postMessage(message)
     },
     onMessage(listener: (message: unknown) => void) {
@@ -143,7 +169,8 @@ function sendToRenderer(channel: string, payload: unknown) {
 
 function assertValidSender(event: IpcMainInvokeEvent) {
   const senderUrl = event.senderFrame?.url || ''
-  if (!isAllowedSenderUrl(senderUrl, VITE_DEV_SERVER_URL)) {
+  if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
+      !isAllowedSenderUrl(senderUrl, VITE_DEV_SERVER_URL)) {
     throw new Error('拒绝来自非本地界面的 IPC 调用')
   }
 }
@@ -151,6 +178,35 @@ function assertValidSender(event: IpcMainInvokeEvent) {
 function registerIpcHandlers() {
   const store = settingsStore!
   const ctrl = controller!
+
+  ipcMain.handle(IPC_CHANNELS.HAS_AUTO_LOGIN, (event, scopeId: string) => {
+    assertValidSender(event)
+    const scope = currentScope()
+    return scope.scopeId === scopeId && loginStore.has(scope)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SET_AUTO_LOGIN, (event, scopeId: string, input: LoginInput | null) => {
+    assertValidSender(event)
+    const scope = currentScope()
+    const status = ctrl.getSnapshot()
+    if (!scope.confirmed || scope.scopeId !== scopeId || status.activeScope.scopeId !== scopeId ||
+        !scope.base.startsWith('https://')) return { ok: false, error: '请先确认当前档案与 HTTPS 教务地址。' }
+    if (status.busy || status.unconfirmedWorkerExit || status.phase === 'stopping') {
+      return { ok: false, error: '请先停止任务。' }
+    }
+    try {
+      if (input !== null && (!safeStorage.isEncryptionAvailable() || process.platform !== 'win32')) {
+        return { ok: false, error: 'Windows 本地加密不可用，未保存账号密码。' }
+      }
+      const cleared = ctrl.clearSession(scopeId)
+      if (!cleared.ok) return { ok: false, error: cleared.error }
+      if (input === null) loginStore.remove(scope)
+      else loginStore.save(scope, input)
+      return { ok: true }
+    } catch {
+      return { ok: false, error: '修改自动登录失败，请检查本机加密和文件权限。' }
+    }
+  })
 
   ipcMain.handle(IPC_CHANNELS.GET_SETTINGS, (event) => {
     assertValidSender(event)
@@ -167,6 +223,17 @@ function registerIpcHandlers() {
       ctrl.syncScope(res.settings)
     }
     return res
+  })
+
+  ipcMain.handle(IPC_CHANNELS.DELETE_PROFILE, (event, base: string, name: string, active: string) => {
+    assertValidSender(event)
+    const status = ctrl.getSnapshot()
+    if (status.busy || status.phase === 'stopping' || status.unconfirmedWorkerExit) {
+      return { ok: false, error: '请先停止任务，等清理完成后再删除档案。' }
+    }
+    const result = store.deleteProfile(base, name, active)
+    if (result.ok && result.settings) ctrl.syncScope(result.settings)
+    return result
   })
 
   ipcMain.handle(IPC_CHANNELS.CONNECT, async (event, opts?: { forceLogin?: boolean }) => {
@@ -199,6 +266,11 @@ function registerIpcHandlers() {
     return ctrl.stop(safeReason)
   })
 
+  ipcMain.handle(IPC_CHANNELS.CLEAR_SESSION, (event, scopeId: string) => {
+    assertValidSender(event)
+    return ctrl.clearSession(scopeId)
+  })
+
   ipcMain.handle(IPC_CHANNELS.CLEAR_MANUAL_HOLD, async (event, holdId: string) => {
     assertValidSender(event)
     const safeHoldId = typeof holdId === 'string' ? holdId.trim().slice(0, 120) : ''
@@ -224,7 +296,7 @@ async function createWindow() {
   win = new BrowserWindow({
     title: 'Grabber_for_NWUers',
     width: 1040,
-    height: 740,
+    height: 800,
     minWidth: 820,
     minHeight: 620,
     backgroundColor: '#f5f7fa',
@@ -300,6 +372,10 @@ app.whenReady().then(async () => {
   controller.syncScope(settingsStore.load())
   registerIpcHandlers()
   await createWindow()
+  const scope = currentScope()
+  if (loginStore.has(scope) && !controller.getSnapshot().busy) {
+    void controller.connect(settingsStore.load()).catch(() => {})
+  }
 })
 
 app.on('before-quit', (event) => {

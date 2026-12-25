@@ -97,6 +97,10 @@ function createMockApi(
   }
 
   const api: GrabberDesktopApi = {
+    hasAutoLogin: vi.fn(async () => false),
+    setAutoLogin: vi.fn(async () => ({ ok: true })),
+    clearSession: vi.fn(async () => ({ ok: true })),
+    deleteProfile: vi.fn(async () => ({ ok: true })),
     getSettings: vi.fn(async () => structuredClone(settings)),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
