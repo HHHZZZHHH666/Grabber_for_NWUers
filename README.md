@@ -4,6 +4,8 @@
 
 ## [下载 Windows x64 公开测试版 v0.1.2](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.2)
 
+## [演示视频](https://www.bilibili.com/video/BV1JfSLzQEFB/?share_source=copy_web&vd_source=3d36b035fa97c80c15f99e4df09f36aa)
+
 推荐从 Assets 下载 **Green.zip 绿色版**，完整解压一次，以后直接运行文件夹中的 `Grabber_for_NWUers.exe`。也可选择 `Setup.exe` 安装版或 `Portable.exe` 单文件版。单文件版每次启动都会解压，等待时间较长。三种版本均未签名，Windows 可能提示未知发布者。需要 Chrome 或 Edge，无需另装 Node.js。
 
 ## 来源与致谢
