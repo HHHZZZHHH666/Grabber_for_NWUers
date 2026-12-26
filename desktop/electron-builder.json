@@ -44,7 +44,14 @@
     }
   ],
   "win": {
+    "artifactName": "${productName}-Windows-x64-${version}-Green.${ext}",
     "target": [
+      {
+        "target": "zip",
+        "arch": [
+          "x64"
+        ]
+      },
       {
         "target": "nsis",
         "arch": [

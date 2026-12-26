@@ -217,6 +217,7 @@ export interface GrabberDesktopApi {
   hasAutoLogin(scopeId: string): Promise<boolean>
   setAutoLogin(scopeId: string, input: { username: string; password: string } | null): Promise<{ ok: boolean; error?: string }>
   getSettings(): Promise<DesktopSettings>
+  rendererReady(): Promise<void>
   saveSettings(settings: DesktopSettings): Promise<SaveSettingsResult>
   deleteProfile(base: string, name: string, active: string): Promise<SaveSettingsResult>
   connect(opts?: { forceLogin?: boolean }): Promise<ConnectResult>
@@ -235,6 +236,7 @@ export const IPC_CHANNELS = {
   HAS_AUTO_LOGIN: 'grabber:hasAutoLogin',
   SET_AUTO_LOGIN: 'grabber:setAutoLogin',
   GET_SETTINGS: 'grabber:getSettings',
+  RENDERER_READY: 'grabber:rendererReady',
   SAVE_SETTINGS: 'grabber:saveSettings',
   DELETE_PROFILE: 'grabber:deleteProfile',
   CONNECT: 'grabber:connect',

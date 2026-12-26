@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -23,9 +23,9 @@ import type {
   TargetRuleInput,
 } from '../electron/shared/types'
 import { getDesktopApi } from './services/desktop-client'
-import TargetFormModal from './components/TargetFormModal.vue'
-import SettingsModal from './components/SettingsModal.vue'
-import LiveConfirmModal from './components/LiveConfirmModal.vue'
+const TargetFormModal = defineAsyncComponent(() => import('./components/TargetFormModal.vue'))
+const SettingsModal = defineAsyncComponent(() => import('./components/SettingsModal.vue'))
+const LiveConfirmModal = defineAsyncComponent(() => import('./components/LiveConfirmModal.vue'))
 import {
   clonePlain,
   formatAdvancedBadges,
@@ -113,6 +113,7 @@ function resolveApi(): GrabberDesktopApi {
 const settings = ref<DesktopSettings>(structuredClone(DEFAULT_CLIENT_SETTINGS))
 const status = ref<StatusSnapshot>(structuredClone(EMPTY_SNAPSHOT))
 const appMeta = ref<AppMetaInfo | null>(null)
+const initialized = ref(false)
 
 // 每次打开默认模拟、冲突退课默认关闭，绝不从历史配置静默恢复正式提交或退课授权
 const runMode = ref<RunMode>('dry')
@@ -125,6 +126,11 @@ const noticeMessage = ref<{ type: 'info' | 'success' | 'warning' | 'error'; text
 const showTargetModal = ref(false)
 const editingRule = ref<TargetRuleInput | null>(null)
 const showSettingsModal = ref(false)
+watch(showSettingsModal, async (open) => {
+  if (open && !appMeta.value) {
+    appMeta.value = await resolveApi().getAppMeta().catch(() => null)
+  }
+})
 const showProfiles = ref(false)
 const showLoginSetup = ref(false)
 const autoLoginEnabled = ref(false)
@@ -616,14 +622,12 @@ watch(
 onMounted(async () => {
   try {
     const api = resolveApi()
-    const [loadedSettings, snap, meta] = await Promise.all([
+    const [loadedSettings, snap] = await Promise.all([
       api.getSettings(),
       api.getStatus(),
-      api.getAppMeta().catch(() => null),
     ])
     settings.value = loadedSettings
     status.value = snap
-    appMeta.value = meta
     visibleLogs.value = Array.isArray(snap.logs) ? snap.logs.slice(-500) : []
     if (snap.busy) {
       runMode.value = snap.mode
@@ -641,6 +645,9 @@ onMounted(async () => {
     unsubLog = api.onLog((entry) => {
       appendLog(entry)
     })
+    initialized.value = true
+    await nextTick()
+    await api.rendererReady()
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     setNotice('error', `初始化桌面接口失败：${msg}`)
@@ -655,7 +662,10 @@ onUnmounted(() => {
 
 <template>
   <NConfigProvider :locale="zhCN" :date-locale="dateZhCN" :theme-overrides="themeOverrides">
-    <div class="app-root">
+    <div v-if="!initialized" role="status" style="padding: 24px; color: #475569">
+      {{ noticeMessage?.text || '正在恢复档案…' }}
+    </div>
+    <div v-else class="app-root">
       <!-- 顶部栏 -->
       <header class="top-bar">
         <div class="brand">
@@ -1313,6 +1323,7 @@ onUnmounted(() => {
 
       <!-- 添加 / 编辑目标弹窗 -->
       <TargetFormModal
+        v-if="showTargetModal"
         v-model:show="showTargetModal"
         :editing-rule="editingRule"
         :existing-targets="settings.targets"
@@ -1321,6 +1332,7 @@ onUnmounted(() => {
 
       <!-- 设置与关于弹窗 -->
       <SettingsModal
+        v-if="showSettingsModal"
         v-model:show="showSettingsModal"
         :settings="settings"
         :auto-drop-on-conflict="autoDropOnConflict"
@@ -1331,6 +1343,7 @@ onUnmounted(() => {
 
       <!-- 正式选课启动前确认弹窗 -->
       <LiveConfirmModal
+        v-if="showLiveConfirm"
         v-model:show="showLiveConfirm"
         :settings="settings"
         :tabs="status.tabs"

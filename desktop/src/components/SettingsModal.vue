@@ -52,7 +52,8 @@ watch(
       localAutoDrop.value = props.autoDropOnConflict
       nextTick(() => baseInputRef.value?.focus())
     }
-  }
+  },
+  { immediate: true }
 )
 
 function close() {
@@ -288,7 +289,7 @@ function handleSave() {
         <div class="about-box">
           <p class="about-title">
             <strong>{{ appMeta?.productName || 'Grabber_for_NWUers' }}</strong>
-            <span>v{{ appMeta?.version || '0.1.0' }}</span>
+            <span v-if="appMeta">v{{ appMeta.version }}</span>
           </p>
           <p class="about-desc">
             面向 NWU 同学的本地正方教务选课桌面工具。{{ appMeta?.upstreamCredit || '致谢原项目 ThisIsLittleSky/grabber 与桌面模板 electron-vite-vue。' }}

@@ -70,7 +70,8 @@ watch(
         firstInputRef.value?.focus()
       })
     }
-  }
+  },
+  { immediate: true }
 )
 
 const duplicateTarget = computed(() =>

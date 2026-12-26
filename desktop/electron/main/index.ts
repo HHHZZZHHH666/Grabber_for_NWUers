@@ -21,6 +21,14 @@ import { isAllowedSenderUrl } from './validation'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+function markStartup(stage: string) {
+  if (process.env.GRABBER_STARTUP_TIMING === '1') {
+    console.info(`[startup] ${stage} ${Math.round(process.uptime() * 1000)}ms`)
+  }
+}
+
+markStartup('main')
+
 process.env.APP_ROOT = path.join(__dirname, '../..')
 
 export const MAIN_DIST = path.join(process.env.APP_ROOT, 'dist-electron')
@@ -175,18 +183,34 @@ function assertValidSender(event: IpcMainInvokeEvent) {
   }
 }
 
-function registerIpcHandlers() {
+function registerIpcHandlers(initialSettings: DesktopSettings) {
   const store = settingsStore!
   const ctrl = controller!
+  let pendingStartup: DesktopSettings | undefined = initialSettings
+  const startupScope = resolveScope(getAppDataDir(), initialSettings.base, initialSettings.accountScope)
+
+  ipcMain.handle(IPC_CHANNELS.RENDERER_READY, (event) => {
+    assertValidSender(event)
+    const settings = pendingStartup
+    pendingStartup = undefined
+    markStartup('interactive')
+    const status = ctrl.getSnapshot()
+    if (!settings || isQuitting || status.busy || status.unconfirmedWorkerExit ||
+        status.phase === 'stopping' || status.activeScope.scopeId !== startupScope.scopeId ||
+        !loginStore.has(startupScope)) return
+    markStartup('connect-start')
+    void ctrl.connect(settings).catch(() => {}).finally(() => markStartup('connect-end'))
+  })
 
   ipcMain.handle(IPC_CHANNELS.HAS_AUTO_LOGIN, (event, scopeId: string) => {
     assertValidSender(event)
-    const scope = currentScope()
+    const scope = pendingStartup ? startupScope : currentScope()
     return scope.scopeId === scopeId && loginStore.has(scope)
   })
 
   ipcMain.handle(IPC_CHANNELS.SET_AUTO_LOGIN, (event, scopeId: string, input: LoginInput | null) => {
     assertValidSender(event)
+    pendingStartup = undefined
     const scope = currentScope()
     const status = ctrl.getSnapshot()
     if (!scope.confirmed || scope.scopeId !== scopeId || status.activeScope.scopeId !== scopeId ||
@@ -210,11 +234,12 @@ function registerIpcHandlers() {
 
   ipcMain.handle(IPC_CHANNELS.GET_SETTINGS, (event) => {
     assertValidSender(event)
-    return store.load()
+    return pendingStartup ?? store.load()
   })
 
   ipcMain.handle(IPC_CHANNELS.SAVE_SETTINGS, (event, rawSettings: DesktopSettings) => {
     assertValidSender(event)
+    pendingStartup = undefined
     if (ctrl.getSnapshot().busy) {
       return { ok: false, error: '任务运行中已锁定配置，请先停止后再修改' }
     }
@@ -227,6 +252,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle(IPC_CHANNELS.DELETE_PROFILE, (event, base: string, name: string, active: string) => {
     assertValidSender(event)
+    pendingStartup = undefined
     const status = ctrl.getSnapshot()
     if (status.busy || status.phase === 'stopping' || status.unconfirmedWorkerExit) {
       return { ok: false, error: '请先停止任务，等清理完成后再删除档案。' }
@@ -238,6 +264,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle(IPC_CHANNELS.CONNECT, async (event, opts?: { forceLogin?: boolean }) => {
     assertValidSender(event)
+    pendingStartup = undefined
     const settings = store.load()
     return ctrl.connect(settings, { forceLogin: Boolean(opts?.forceLogin) })
   })
@@ -246,6 +273,7 @@ function registerIpcHandlers() {
     IPC_CHANNELS.REFRESH_TABS,
     async (event, opts?: { allowLogin?: boolean; forceLogin?: boolean }) => {
       assertValidSender(event)
+      pendingStartup = undefined
       const settings = store.load()
       return ctrl.refreshTabs(settings, {
         allowLogin: Boolean(opts?.allowLogin),
@@ -256,18 +284,21 @@ function registerIpcHandlers() {
 
   ipcMain.handle(IPC_CHANNELS.START, async (event, params: StartRunParams) => {
     assertValidSender(event)
+    pendingStartup = undefined
     const settings = store.load()
     return ctrl.start(settings, params)
   })
 
   ipcMain.handle(IPC_CHANNELS.STOP, async (event, reason?: string) => {
     assertValidSender(event)
+    pendingStartup = undefined
     const safeReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 100) : '用户停止'
     return ctrl.stop(safeReason)
   })
 
   ipcMain.handle(IPC_CHANNELS.CLEAR_SESSION, (event, scopeId: string) => {
     assertValidSender(event)
+    pendingStartup = undefined
     return ctrl.clearSession(scopeId)
   })
 
@@ -300,7 +331,7 @@ async function createWindow() {
     minWidth: 820,
     minHeight: 620,
     backgroundColor: '#f5f7fa',
-    show: false,
+    show: true,
     webPreferences: {
       preload,
       contextIsolation: true,
@@ -311,9 +342,8 @@ async function createWindow() {
     },
   })
 
-  win.once('ready-to-show', () => {
-    win?.show()
-  })
+  markStartup('window-created')
+  win.once('ready-to-show', () => markStartup('first-paint'))
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://')) {
@@ -369,13 +399,11 @@ app.whenReady().then(async () => {
     },
   })
 
-  controller.syncScope(settingsStore.load())
-  registerIpcHandlers()
-  await createWindow()
-  const scope = currentScope()
-  if (loginStore.has(scope) && !controller.getSnapshot().busy) {
-    void controller.connect(settingsStore.load()).catch(() => {})
-  }
+  const loadingWindow = createWindow()
+  const initialSettings = settingsStore.load()
+  controller.syncScope(initialSettings)
+  registerIpcHandlers(initialSettings)
+  await loadingWindow
 })
 
 app.on('before-quit', (event) => {

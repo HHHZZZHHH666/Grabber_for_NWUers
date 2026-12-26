@@ -1,6 +1,6 @@
 {
   "name": "grabber-for-nwuers-desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "main": "dist-electron/main/index.js",
   "description": "Grabber_for_NWUers Windows Desktop Application",
   "author": "Grabber_for_NWUers Contributors",

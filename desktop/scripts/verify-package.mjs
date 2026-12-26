@@ -411,11 +411,14 @@ export async function main() {
   const portableName = `Grabber_for_NWUers-Windows-x64-${version}-Portable.exe`
   const setupPath = path.join(releaseDir, setupName)
   const portablePath = path.join(releaseDir, portableName)
+  const zipName = `Grabber_for_NWUers-Windows-x64-${version}-Green.zip`
+  const zipPath = path.join(releaseDir, zipName)
 
   if (!fs.existsSync(setupPath)) fail(`缺少 NSIS 安装版产物: ${setupPath}`)
   if (!fs.existsSync(portablePath)) fail(`缺少 Portable 免安装版产物: ${portablePath}`)
   if (setupName === portableName) fail('安装版与免安装版文件名相同')
-  pass(`发现双产物：${setupName} 与 ${portableName}`)
+  if (!fs.existsSync(zipPath)) fail(`缺少绿色版产物: ${zipPath}`)
+  pass(`发现三种产物：${setupName}、${portableName} 与 ${zipName}`)
 
   // 校验核心目录与双份许可
   const resDir = path.join(unpackedDir, 'resources')
@@ -458,6 +461,32 @@ export async function main() {
   // 扫描 unpacked 目录与 app.asar，拒绝敏感/开发文件
   const unpackedFiles = walkFiles(unpackedDir).map((f) => f.rel)
   checkForbiddenList(unpackedFiles, 'win-unpacked 外部资源')
+  const zipEntries = JSON.parse(execFileSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $zip = [System.IO.Compression.ZipFile]::OpenRead($env:GRABBER_ZIP)
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try {
+        $zip.Entries | Where-Object { $_.Name } | ForEach-Object {
+          $stream = $_.Open()
+          try {
+            [PSCustomObject]@{ path = $_.FullName; hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+          } finally { $stream.Dispose() }
+        } | ConvertTo-Json -Compress
+      } finally { $sha.Dispose(); $zip.Dispose() }
+    `,
+  ], { encoding: 'utf8', env: { ...process.env, GRABBER_ZIP: zipPath } }))
+  const expected = new Set(unpackedFiles)
+  expected.delete('resources/elevate.exe')
+  for (const entry of zipEntries) {
+    if (!expected.delete(entry.path) || entry.hash !== sha256File(path.join(unpackedDir, entry.path))) {
+      fail(`绿色版文件与 win-unpacked 不一致: ${entry.path}`)
+    }
+  }
+  if (expected.size) fail(`绿色版缺少文件: ${[...expected].join(', ')}`)
+  pass(`绿色版 ${zipEntries.length} 个文件与 win-unpacked 逐一匹配`)
 
   if (!fs.existsSync(asarPath)) fail(`缺少 app.asar: ${asarPath}`)
   const asarFiles = readAsarPaths(asarPath)
@@ -474,14 +503,17 @@ export async function main() {
   console.log('\n=== 构建产物清单 ===')
   const sigIssues = []
   let unsignedCount = 0
+  const sums = []
   for (const item of [
+    { label: '绿色版 ZIP（检查包内主程序签名）', name: zipName, file: zipPath, executable: path.join(unpackedDir, 'Grabber_for_NWUers.exe') },
     { label: 'NSIS 安装版', name: setupName, file: setupPath },
     { label: 'Portable 免安装版', name: portableName, file: portablePath },
   ]) {
     const sizeBytes = fs.statSync(item.file).size
     const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(2)
     const hash = sha256File(item.file)
-    const sig = checkAuthenticode(item.file)
+    sums.push(`${hash}  ${item.name}`)
+    const sig = checkAuthenticode(item.executable ?? item.file)
     console.log(`- ${item.label}: ${item.name}`)
     console.log(`  大小: ${sizeBytes} bytes (${sizeMB} MB)`)
     console.log(`  SHA-256: ${hash}`)
@@ -500,11 +532,8 @@ export async function main() {
   if (sigIssues.length > 0) {
     fail(`签名核验未完成或存在无效签名（禁止判定通过）：\n  - ${sigIssues.join('\n  - ')}`)
   }
-  if (unsignedCount > 0) {
-    console.log('[verify-package] 全部打包核验通过（已确认双产物为本地未签名构建 NotSigned，仅限本地验收测试）。')
-  } else {
-    console.log('[verify-package] 全部打包核验通过（双产物均具备有效数字签名 Valid）！')
-  }
+  fs.writeFileSync(path.join(releaseDir, 'SHA256SUMS.txt'), sums.join('\n') + '\n')
+  pass(`三种产物核验通过，未签名的可执行文件共 ${unsignedCount} 个，已生成 SHA256SUMS.txt`)
 }
 
 const isMainModule = Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename)

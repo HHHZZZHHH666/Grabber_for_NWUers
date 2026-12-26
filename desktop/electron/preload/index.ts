@@ -19,6 +19,9 @@ const api: GrabberDesktopApi = {
   getSettings() {
     return ipcRenderer.invoke(IPC_CHANNELS.GET_SETTINGS)
   },
+  rendererReady() {
+    return ipcRenderer.invoke(IPC_CHANNELS.RENDERER_READY)
+  },
   saveSettings(settings: DesktopSettings) {
     return ipcRenderer.invoke(IPC_CHANNELS.SAVE_SETTINGS, settings)
   },

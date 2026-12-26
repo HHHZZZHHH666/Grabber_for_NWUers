@@ -101,6 +101,7 @@ function createMockDesktopApi(initialSettings?: Partial<DesktopSettings>, initia
     clearSession: vi.fn(async () => ({ ok: true })),
     deleteProfile: vi.fn(async () => ({ ok: true })),
     getSettings: vi.fn(async () => structuredClone(settings)),
+    rendererReady: vi.fn(async () => {}),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
       savedSettingsHistory.push(structuredClone(next))
@@ -171,6 +172,23 @@ function createMockDesktopApi(initialSettings?: Partial<DesktopSettings>, initia
 }
 
 describe('Batch 4: Single-window Vue UI interactions & status scenarios', () => {
+  it('restores settings before enabling actions and defers application metadata', async () => {
+    const mock = createMockDesktopApi()
+    const settings = await mock.api.getSettings()
+    let release!: (value: DesktopSettings) => void
+    vi.mocked(mock.api.getSettings).mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    const wrapper = mount(App, { props: { api: mock.api } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="start-btn"]').exists()).toBe(false)
+    expect(mock.api.rendererReady).not.toHaveBeenCalled()
+    release(settings)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="start-btn"]').exists()).toBe(true)
+    expect(mock.api.rendererReady).toHaveBeenCalledTimes(1)
+    expect(mock.api.getAppMeta).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('handles empty targets: disables live start, allows login and dry run', async () => {
     const mock = createMockDesktopApi({ targets: [] })
     const wrapper = mount(App, { props: { api: mock.api } })
@@ -313,6 +331,7 @@ describe('Batch 4: Single-window Vue UI interactions & status scenarios', () => 
     // 确认弹窗未点确认前不得调用 start
     expect(mock.startCalls.length).toBe(1)
 
+    await vi.waitFor(() => expect(document.body.querySelector('[data-testid="confirm-live-start"]')).not.toBeNull())
     const confirmBtn = document.body.querySelector('[data-testid="confirm-live-start"]') as HTMLButtonElement | null
     expect(confirmBtn).not.toBeNull()
     confirmBtn!.click()
@@ -332,6 +351,7 @@ describe('Batch 4: Single-window Vue UI interactions & status scenarios', () => 
     await wrapper.find('[data-testid="add-target-btn"]').trigger('click')
     await flushPromises()
 
+    await vi.waitFor(() => expect(document.body.querySelector('.target-form')).not.toBeNull())
     const formEl = document.body.querySelector('.target-form') as HTMLFormElement | null
     expect(formEl).not.toBeNull()
 

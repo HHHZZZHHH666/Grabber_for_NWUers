@@ -102,6 +102,7 @@ function createMockApi(
     clearSession: vi.fn(async () => ({ ok: true })),
     deleteProfile: vi.fn(async () => ({ ok: true })),
     getSettings: vi.fn(async () => structuredClone(settings)),
+    rendererReady: vi.fn(async () => {}),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
       return { ok: true, settings: structuredClone(settings) }
@@ -313,7 +314,7 @@ describe('R06, R02-UI, R03-UI regressions', () => {
     await wrapper.find('[data-testid="settings-btn"]').trigger('click')
     await flushPromises()
 
-    expect(document.body.querySelectorAll('#setting-account').length).toBe(1)
+    await vi.waitFor(() => expect(document.body.querySelectorAll('#setting-account').length).toBe(1))
     const footerEl = document.body.querySelector('.n-card__footer')
     expect(footerEl).not.toBeNull()
     expect(footerEl!.textContent).toContain('保存设置')

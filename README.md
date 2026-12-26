@@ -2,9 +2,9 @@
 
 适配正方教务系统 V-9.0 的非官方选课助手，针对 NWU 做了优化。其他使用正方 9.0 的高校也可试用，实际兼容性取决于学校配置。**Windows 桌面端**和 **Node.js 命令行版**均支持自动发现选课分项、按教师和时间筛选教学班、检查余量。首次使用请先在模拟模式核对结果。
 
-## [下载 Windows x64 公开测试版 v0.1.1](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.1)
+## [下载 Windows x64 公开测试版 v0.1.2](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.2)
 
-在发布页的 Assets 中选择 `Portable.exe` 结尾的免安装版或 `Setup.exe` 结尾的安装包。两者均未进行数字签名，Windows 可能提示未知发布者。需要 Chrome 或 Edge，无需另装 Node.js。
+推荐从 Assets 下载 **Green.zip 绿色版**，完整解压一次，以后直接运行文件夹中的 `Grabber_for_NWUers.exe`。也可选择 `Setup.exe` 安装版或 `Portable.exe` 单文件版。单文件版每次启动都会解压，等待时间较长。三种版本均未签名，Windows 可能提示未知发布者。需要 Chrome 或 Edge，无需另装 Node.js。
 
 ## 来源与致谢
 
@@ -59,12 +59,14 @@ npm.cmd --prefix desktop run test:ui
 # 4. 本地开发启动
 npm.cmd --prefix desktop run dev
 
-# 5. 构建 Windows x64 安装版（NSIS）与免安装版（Portable），显式关闭自动发布
+# 5. 构建 Windows x64 绿色版（ZIP）、安装版（NSIS）与单文件版（Portable），关闭自动发布
 npm.cmd --prefix desktop run build:win
 
 # 6. 核验打包产物（ASAR、白名单核心、双份许可、离线冒烟与 SHA-256 清单）
 npm.cmd --prefix desktop run verify:package
 ```
+
+从 v0.1.2 本地构建起，推荐完整解压 `Green.zip` 到独立文件夹，直接运行其中的 `Grabber_for_NWUers.exe`。日常使用可为它创建桌面快捷方式。安装版也只需安装一次。单文件 Portable 每次运行时都要解压。校验脚本将逐个比对 ZIP 与 `win-unpacked` 内的文件，并在全部通过后写入 `SHA256SUMS.txt`。
 
 > 若出现浏览器无法启动提示，请确认本机已安装最新版 Chrome 或 Microsoft Edge，或在桌面端「设置」中切换登录浏览器偏好。
 
