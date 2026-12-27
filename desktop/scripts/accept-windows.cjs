@@ -156,6 +156,8 @@ async function run(report) {
     await page.getByTestId('add-target-btn').click()
     const input = page.getByPlaceholder(/12003190/).first()
     await input.fill('660001')
+    await page.locator('#target-group').fill('体育')
+    await page.locator('#group-priority').fill('2')
     await input.press('Enter')
     await until(async () => (await settings()).targets[0]?.kch === '660001', '添加示例课')
     const verifyScope = async () => {
@@ -188,6 +190,32 @@ async function run(report) {
     await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
     await verifyScope()
     report.profilesVerified = true
+    const profilePath = path.join(userData, 'sample.json')
+    const logPath = path.join(userData, 'report.txt')
+    await app.evaluate(({ dialog }, files) => {
+      dialog.showSaveDialog = async (_owner, options) => ({
+        canceled: false, filePath: options.defaultPath.endsWith('.json') ? files.profilePath : files.logPath,
+      })
+    }, { profilePath, logPath })
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('export-profile').click()
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    const portable = JSON.parse(fs.readFileSync(profilePath, 'utf8'))
+    assert.equal(portable.targets[0].group, '体育')
+    assert.equal(portable.targets[0].priority, 2)
+    assert.equal(portable.targets[0].limit, 1)
+    await page.getByTestId('profiles-btn').click()
+    await page.locator('input[type=file]').setInputFiles(profilePath)
+    await page.getByTestId('import-name').fill('迁移验收')
+    await page.getByTestId('confirm-import').click()
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    assert.equal((await settings()).accountScope, '迁移验收')
+    assert.deepEqual((await settings()).targets, portable.targets)
+    await page.getByTestId('profiles-btn').click()
+    await page.getByTestId('profile-row').filter({ hasText: 'offline_test' }).getByTestId('use-profile').click()
+    await page.getByTestId('profiles-panel').waitFor({ state: 'hidden' })
+    await verifyScope()
+    report.profileTransferVerified = true
     const repoLink = page.getByTestId('repo-link')
     assert.equal(await repoLink.getAttribute('href'), 'https://github.com/HHHZZZHHH666/Grabber_for_NWUers')
     assert.equal(await repoLink.getAttribute('target'), '_blank')
@@ -209,6 +237,12 @@ async function run(report) {
       assert.ok(current.busy && current.mode === 'dry')
     }
     await simulate()
+    await page.getByTestId('export-logs').click()
+    await until(() => fs.existsSync(logPath) && fs.statSync(logPath).size > 0, '导出脱敏日志')
+    const logText = fs.readFileSync(logPath, 'utf8')
+    assert.ok(logText.includes('脱敏事件摘要'))
+    assert.ok(!logText.includes('660001') && !logText.includes(base) && !logText.includes('offline_test'))
+    report.logExportVerified = true
     const clearSession = page.getByTestId('clear-session-btn')
     assert.ok(await clearSession.isDisabled())
     assert.ok(await page.getByTestId('profiles-btn').isDisabled())

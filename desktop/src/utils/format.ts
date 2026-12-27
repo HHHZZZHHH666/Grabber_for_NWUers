@@ -50,6 +50,8 @@ export function getPhaseMeta(phase: TaskPhase): StatusMeta {
 
 export function getTargetStatusMeta(status?: TargetRuntimeStatus): StatusMeta {
   switch (status) {
+    case 'group_full':
+      return { label: '组内已满', icon: '✓', type: 'info' }
     case 'selected':
       return { label: '已选（课表已核实）', icon: '✓', type: 'success' }
     case 'submitted':

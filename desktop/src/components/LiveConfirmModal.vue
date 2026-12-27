@@ -64,6 +64,7 @@ function tabScopeLabel(settings: DesktopSettings, tabs: TabInfo[]): string {
             <ul class="target-preview">
               <li v-for="item in settings.targets" :key="item.id">
                 <strong>{{ formatCourseLabel(item).primary }}</strong>
+                <span v-if="item.group"> · {{ item.group }}组限 {{ item.limit }} 门 · 优先级 {{ item.priority }}</span>
                 <span v-if="item.kch && item.kw">（{{ item.kch }}）</span>
                 · 教师：{{ formatTeacherPreference(item.teacher) }}
                 <span v-if="item.sksj"> · 时间：{{ item.sksj }}</span>

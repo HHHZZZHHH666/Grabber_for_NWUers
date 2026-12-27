@@ -16,6 +16,7 @@ const emit = defineEmits<{
 }>()
 
 const showAdvanced = ref(false)
+const groups = computed(() => [...new Set(props.existingTargets.map(item => item.group).filter(Boolean))])
 const errorText = ref('')
 const firstInputRef = ref<HTMLInputElement | null>(null)
 
@@ -32,7 +33,15 @@ const form = reactive<TargetRuleInput>({
   njdm_id: '',
 })
 
+function updateGroup(name: string) {
+  const existing = props.existingTargets.filter(item => item.group === name.trim())
+  form.limit = existing[0]?.limit ?? 1
+  form.priority = Math.min(999, 1 + Math.max(0, ...existing.map(item => item.priority ?? 1)))
+}
+
 function resetFromProps() {
+  form.limit = 1
+  form.priority = 1
   errorText.value = ''
   if (props.editingRule) {
     Object.assign(form, props.editingRule)
@@ -100,7 +109,13 @@ function handleSubmit() {
     return
   }
 
+  const group = form.group?.trim()
+  if (group && ![form.limit, form.priority].every(value => Number.isInteger(value) && value! > 0 && value! <= 999)) {
+    errorText.value = '上限和优先级请填写 1 至 999 的整数。'
+    return
+  }
   emit('save', {
+    ...(group ? { group, limit: form.limit, priority: form.priority } : {}),
     id: form.id || `rule_${Date.now()}`,
     kch,
     kw,
@@ -210,6 +225,17 @@ function onFormKeydown(e: KeyboardEvent) {
           placeholder="例如：星期三 或 星期二第3-4节"
           autocomplete="off"
         />
+      </div>
+
+      <div class="field-group">
+        <label for="target-group" class="field-label">选课组（可选）</label>
+        <input id="target-group" v-model="form.group" list="course-groups" class="native-input" maxlength="32" placeholder="留空独立选课，或输入组名，例如体育" @input="updateGroup(($event.target as HTMLInputElement).value)" />
+        <datalist id="course-groups"><option v-for="name in groups" :key="name" :value="name" /></datalist>
+        <div v-if="form.group?.trim()" class="field-row">
+          <label>整组最多选（门）<input id="group-limit" v-model.number="form.limit" type="number" min="1" max="999" class="native-input" /></label>
+          <label>优先级（1 最先）<input id="group-priority" v-model.number="form.priority" type="number" min="1" max="999" class="native-input" /></label>
+        </div>
+        <span v-if="form.group?.trim()" class="field-hint">同名即同组，修改上限对整组生效。优先级相同按列表顺序，已选课程计入上限。</span>
       </div>
 
       <div class="advanced-toggle">

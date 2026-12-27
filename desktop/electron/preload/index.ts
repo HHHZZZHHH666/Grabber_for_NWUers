@@ -10,6 +10,12 @@ import type {
 } from '../shared/types'
 
 const api: GrabberDesktopApi = {
+  exportFile(kind, logs) {
+    return ipcRenderer.invoke(IPC_CHANNELS.EXPORT_FILE, kind, logs)
+  },
+  importProfile(text, name) {
+    return ipcRenderer.invoke(IPC_CHANNELS.IMPORT_PROFILE, text, name)
+  },
   hasAutoLogin(scopeId) {
     return ipcRenderer.invoke(IPC_CHANNELS.HAS_AUTO_LOGIN, scopeId)
   },

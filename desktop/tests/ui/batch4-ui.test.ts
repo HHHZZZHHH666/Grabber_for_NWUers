@@ -102,6 +102,8 @@ function createMockDesktopApi(initialSettings?: Partial<DesktopSettings>, initia
     deleteProfile: vi.fn(async () => ({ ok: true })),
     getSettings: vi.fn(async () => structuredClone(settings)),
     rendererReady: vi.fn(async () => {}),
+    exportFile: vi.fn(async () => ({ ok: true })),
+    importProfile: vi.fn(async () => ({ ok: false })),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
       savedSettingsHistory.push(structuredClone(next))
@@ -371,6 +373,9 @@ describe('Batch 4: Single-window Vue UI interactions & status scenarios', () => 
     kchInput.dispatchEvent(new Event('input', { bubbles: true }))
     teacherInput.value = '教师甲, 教师乙'
     teacherInput.dispatchEvent(new Event('input', { bubbles: true }))
+    const groupInput = document.body.querySelector('#target-group') as HTMLInputElement
+    groupInput.value = '体育'
+    groupInput.dispatchEvent(new Event('input', { bubbles: true }))
 
     formEl!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushPromises()
@@ -379,6 +384,8 @@ describe('Batch 4: Single-window Vue UI interactions & status scenarios', () => 
     expect(mock.savedSettingsHistory[0].targets.length).toBe(1)
     expect(wrapper.text()).toContain('示例课程 X')
     expect(wrapper.text()).toContain('教师甲 → 教师乙')
+    expect(mock.savedSettingsHistory[0].targets[0]).toMatchObject({ group: '体育', limit: 1, priority: 1 })
+    expect(wrapper.text()).toContain('体育 · 限 1 门')
 
     wrapper.unmount()
   })

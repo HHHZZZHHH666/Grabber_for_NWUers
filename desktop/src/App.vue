@@ -357,6 +357,11 @@ async function handleSaveTarget(rule: TargetRuleInput) {
   } else {
     next.targets.push(clonePlain(rule))
   }
+  if (rule.group) {
+    for (const target of next.targets) {
+      if (target.group === rule.group) target.limit = rule.limit
+    }
+  }
   await persistSettings(next, false)
 }
 
@@ -369,7 +374,77 @@ async function handleDeleteTarget(rule: TargetRuleInput) {
   setNotice('info', `已删除目标课程「${formatCourseLabel(rule).primary}」`)
 }
 
+const importFile = ref<HTMLInputElement>()
+const importing = ref<{ text: string; count: number; site: string } | null>(null)
+const exporting = ref(false)
+
+async function exportData(kind: 'logs' | 'profile') {
+  exporting.value = true
+  profileError.value = ''
+  try {
+    const result = await resolveApi().exportFile(kind, kind === 'logs' ? clonePlain(visibleLogs.value) : undefined)
+    if (result.ok) {
+      if (kind === 'profile') showProfiles.value = false
+      setNotice('success', kind === 'profile' ? '档案已导出，请妥善保管。' : '已导出脱敏摘要。请先检查 TXT 文件，再手动附到 GitHub Issue。')
+    } else if (result.error) {
+      if (kind === 'profile') profileError.value = result.error
+      else setNotice('error', result.error)
+    }
+  } catch {
+    if (kind === 'profile') profileError.value = '导出失败，请重试。'
+    else setNotice('error', '日志导出失败，请重试。')
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function previewProfile() {
+  const file = importFile.value?.files?.[0]
+  if (!file || !importFile.value) return
+  importFile.value.value = ''
+  profileError.value = ''
+  profileBusy.value = true
+  try {
+    if (file.size > 2 * 1024 * 1024) throw new Error()
+    const text = await file.text()
+    const raw = JSON.parse(text)
+    if (raw?.format !== 'grabber-profile' || raw.version !== 1 || typeof raw.name !== 'string' ||
+        typeof raw.site !== 'string' || !Array.isArray(raw.targets)) throw new Error()
+    importing.value = { text, count: raw.targets.length, site: raw.site }
+    newProfile.value = raw.name.slice(0, 64)
+  } catch {
+    profileError.value = '请选择本软件导出的 JSON 档案（最多 2 MiB）。'
+  } finally {
+    profileBusy.value = false
+  }
+}
+
+async function importData() {
+  if (!importing.value || isBusy.value || profileBusy.value) return
+  profileBusy.value = true
+  try {
+    const result = await resolveApi().importProfile(importing.value.text, newProfile.value.trim())
+    if (!result.ok || !result.settings) {
+      profileError.value = result.error || '导入失败'
+      return
+    }
+    settings.value = clonePlain(result.settings)
+    visibleLogs.value = []
+    runMode.value = 'dry'
+    autoDropOnConflict.value = false
+    quickAccountInput.value = ''
+    importing.value = null
+    showProfiles.value = false
+    setNotice('success', '已导入并切换到新档案。请核对课程和已选课表，再模拟运行。')
+  } catch {
+    profileError.value = '导入失败，请核对档案。'
+  } finally {
+    profileBusy.value = false
+  }
+}
+
 function openProfiles() {
+  importing.value = null
   newProfile.value = ''
   profileError.value = ''
   pendingDeletion.value = null
@@ -1012,6 +1087,7 @@ onUnmounted(() => {
                 >
                   <td>
                     <div class="course-primary">{{ formatCourseLabel(rule).primary }}</div>
+                    <div v-if="rule.group" class="course-secondary">{{ rule.group }} · 限 {{ rule.limit }} 门 · 优先级 {{ rule.priority }}</div>
                     <div class="course-secondary">{{ formatCourseLabel(rule).secondary }}</div>
                   </td>
                   <td>{{ formatTeacherPreference(rule.teacher) }}</td>
@@ -1184,6 +1260,9 @@ onUnmounted(() => {
               <h2 id="logs-heading" class="section-title">运行日志</h2>
               <span class="count-pill">最近 {{ visibleLogs.length }} / 500 行</span>
             </div>
+            <NSpace align="center" size="small">
+            <NButton size="tiny" data-testid="export-logs" :disabled="exporting || !visibleLogs.length" @click="exportData('logs')">导出脱敏日志</NButton>
+            <a href="https://github.com/HHHZZZHHH666/Grabber_for_NWUers/issues/new" target="_blank" rel="noopener noreferrer">提交 Issue ↗</a>
             <NButton
               size="tiny"
               quaternary
@@ -1192,6 +1271,7 @@ onUnmounted(() => {
             >
               清空显示
             </NButton>
+            </NSpace>
           </div>
 
           <div
@@ -1264,6 +1344,16 @@ onUnmounted(() => {
               <NButton data-testid="confirm-profile-delete" type="error" :disabled="isBusy" :loading="profileBusy" @click="confirmDeleteProfile">永久删除</NButton>
             </NSpace>
           </template>
+          <template v-else-if="importing">
+            <strong>导入为新档案 · {{ importing.count }} 条目标</strong>
+            <div class="profile-site">{{ importing.site }}</div>
+            <div>只导入同站点课程与分项。已有档案不会被覆盖。导入后请先核对已选课表。</div>
+            <input v-model="newProfile" class="quick-account-input" data-testid="import-name" aria-label="导入档案名" maxlength="64" />
+            <NSpace justify="end">
+              <NButton :disabled="profileBusy" @click="importing = null; profileError = ''; newProfile = ''">取消</NButton>
+              <NButton type="primary" data-testid="confirm-import" :loading="profileBusy" :disabled="!newProfile.trim() || isBusy" @click="importData">导入并使用</NButton>
+            </NSpace>
+          </template>
           <template v-else-if="hasValidBase">
             <div class="profile-site">{{ settings.base }}</div>
             <div class="profile-list">
@@ -1288,6 +1378,12 @@ onUnmounted(() => {
               <NButton attr-type="submit" type="primary" size="small" :disabled="!newProfile.trim() || profileBusy || isBusy" data-testid="create-profile">新建并使用</NButton>
             </form>
             <div class="profile-help">切换后保留原档案，下次启动自动使用上次选择的档案。登录时请核对学校账号。</div>
+            <NSpace>
+              <NButton size="small" data-testid="export-profile" :disabled="!hasConfirmedAccount || profileBusy || exporting" @click="exportData('profile')">导出当前档案</NButton>
+              <NButton size="small" data-testid="import-profile" :disabled="profileBusy || isBusy" @click="importFile?.click()">导入档案</NButton>
+              <input ref="importFile" hidden type="file" accept=".json" @change="previewProfile" />
+            </NSpace>
+            <div class="profile-help">JSON 含档案名、站点、分项和目标课程，不含密码、登录状态和日志。请勿上传档案到公开 Issue。</div>
           </template>
           <template v-else>
             <div>请先在设置中填写教务系统地址和首个档案名。</div>

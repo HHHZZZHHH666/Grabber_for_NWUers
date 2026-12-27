@@ -20,6 +20,7 @@ export type ConnectionState =
   | 'expired'
 
 export type TargetRuntimeStatus =
+  | 'group_full'
   | 'waiting'
   | 'unmatched'
   | 'multi_candidate'
@@ -33,6 +34,9 @@ export type TargetRuntimeStatus =
   | 'error'
 
 export interface TargetRuleInput {
+  group?: string
+  limit?: number
+  priority?: number
   id: string
   kch: string
   kw: string
@@ -214,6 +218,8 @@ export interface AppMetaInfo {
 }
 
 export interface GrabberDesktopApi {
+  exportFile(kind: 'profile' | 'logs', logs?: LogEntry[]): Promise<{ ok: boolean; error?: string }>
+  importProfile(text: string, name: string): Promise<SaveSettingsResult>
   hasAutoLogin(scopeId: string): Promise<boolean>
   setAutoLogin(scopeId: string, input: { username: string; password: string } | null): Promise<{ ok: boolean; error?: string }>
   getSettings(): Promise<DesktopSettings>
@@ -239,6 +245,8 @@ export const IPC_CHANNELS = {
   RENDERER_READY: 'grabber:rendererReady',
   SAVE_SETTINGS: 'grabber:saveSettings',
   DELETE_PROFILE: 'grabber:deleteProfile',
+  IMPORT_PROFILE: 'grabber:importProfile',
+  EXPORT_FILE: 'grabber:exportFile',
   CONNECT: 'grabber:connect',
   REFRESH_TABS: 'grabber:refreshTabs',
   START: 'grabber:start',

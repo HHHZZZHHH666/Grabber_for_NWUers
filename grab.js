@@ -1733,6 +1733,46 @@ function hasPriorityTie(allMatched, targetCand) {
   return false;
 }
 
+const acceptedByGroup = new Map();
+
+function buildGroupIndex(buckets, selected) {
+  const groups = new Map();
+  const courses = buckets.flatMap(bucket => bucket.list);
+  for (const rule of state.rules) {
+    if (!rule.group) continue;
+    if (!groups.has(rule.group)) {
+      groups.set(rule.group, { members: [], courses: new Map(), taken: new Set(acceptedByGroup.get(rule.group)), limit: rule.limit });
+    }
+    const group = groups.get(rule.group);
+    group.members.push(rule);
+    for (const course of courses) {
+      if (matchLib.matchCourse(rule, course)) group.courses.set(getCourseKey(course), course);
+    }
+  }
+  for (const group of groups.values()) {
+    for (const row of selected || []) {
+      const known = [...group.courses.values()].find(course => isSameCourse(course, row));
+      if (known || group.members.some(rule => matchLib.matchCourse(rule, row) ||
+          rule.kch.includes(trimId(row.kch)) || rule.kch.includes(trimId(row.kch_id)))) {
+        group.taken.add(getCourseKey(known || row));
+      }
+    }
+  }
+  return groups;
+}
+
+function groupGate(group) {
+  const taken = new Set(group.taken);
+  for (const [key, course] of group.courses) {
+    if (state.claim[key]) taken.add(key);
+    if (isCourseInManualHold(course)) return 'hold';
+  }
+  if (manualHoldRecords.some(record => group.members.some(rule =>
+      rule.id === record.ruleId || matchLib.matchCourse(rule, record)))) return 'hold';
+  if (taken.size >= group.limit) return 'full';
+  return '';
+}
+
 async function scanOnce(rc) {
   if (state.querying) return [];
   state.querying = true;
@@ -1744,6 +1784,22 @@ async function scanOnce(rc) {
     var roundCtx = createRoundContext();
     var detailCache = roundCtx.detailCache;
     var choosedCache = null;
+    const grouped = isSubmitArmed() && state.rules.some(rule => rule.group);
+    let unavailable = false;
+    if (grouped) {
+      try {
+        choosedCache = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbChoosedDisplay.html', params.fetchChoosedParams(templates));
+        if (!Array.isArray(choosedCache) || choosedCache.some(row => !row || !getCourseKey(row))) {
+          throw new Error('课表格式异常');
+        }
+      } catch (error) {
+        if (error instanceof SessionError || error instanceof CancelledError) throw error;
+        unavailable = true;
+        choosedCache = null;
+        log('[选课组] 已选课表暂不可用，本轮暂停分组目标', 'warn');
+      }
+    }
+    const groups = grouped ? buildGroupIndex(buckets, choosedCache) : new Map();
     var allHits = [];
     var matchedTotal = 0;
     var unclaimedAfter = 0;
@@ -1846,6 +1902,17 @@ async function scanOnce(rc) {
         for (var hi = 0; hi < pendingGroups.length; hi++) {
           if (state.stopped) throw new CancelledError('扫描期间已停止');
           var pg = pendingGroups[hi];
+          const related = [...groups.values()].filter(group => group.courses.has(pg.courseKey));
+          if (related.length && !isCourseInManualHold(pg.course)) {
+            const gate = unavailable ? 'unknown' : related.length > 1 || !rule.group ? 'overlap' : groupGate(related[0]);
+            if (gate && !(choosedCache || []).some(row => isSameCourse(row, pg.course))) {
+              const messages = { unknown: '课表不可用，本轮暂停', overlap: '课程与其他组或独立目标重叠，请调整',
+                full: '已达组内上限', hold: '组内有待核对课程，已暂停' };
+              emitTargetStatus(rule, pg.course, gate === 'full' ? 'group_full' : 'error',
+                (rule.group || '分组') + ' · ' + messages[gate]);
+              continue;
+            }
+          }
           if (isCourseInManualHold(pg.course)) {
             var holdRec = findManualHoldRecord(pg.course);
             var holdSummary = (holdRec && holdRec.reason) || '该课程处于待核对暂停状态，人工解除前禁止提交';
@@ -1854,11 +1921,16 @@ async function scanOnce(rc) {
             continue;
           }
           choosedCache = await maybeAutoSelectGroup(rc, pg, rule, detailCache, choosedCache, roundCtx);
+          if (rule.group && state.claim[pg.courseKey]) {
+            if (!acceptedByGroup.has(rule.group)) acceptedByGroup.set(rule.group, new Set());
+            acceptedByGroup.get(rule.group).add(pg.courseKey);
+          }
         }
       }
 
       for (var ui = 0; ui < courseGroups.length; ui++) {
-        if (!state.claim[courseGroups[ui].courseKey]) unclaimedAfter++;
+        if (!state.claim[courseGroups[ui].courseKey] &&
+            !(rule.group && !unavailable && groupGate(groups.get(rule.group)) === 'full')) unclaimedAfter++;
       }
     }
 

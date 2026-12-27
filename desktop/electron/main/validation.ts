@@ -81,6 +81,7 @@ export function sanitizeTargetRule(raw: unknown, index: number): TargetRuleInput
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
   const rule: TargetRuleInput = {
+    ...(cleanStr(obj.group, 32) ? { group: cleanStr(obj.group, 32), limit: Number(obj.limit ?? 1), priority: Number(obj.priority ?? 1) } : {}),
     id: cleanStr(obj.id, 64) || `rule_${index + 1}`,
     kch: cleanStr(obj.kch, 120),
     kw: cleanStr(obj.kw, 120),
@@ -104,6 +105,10 @@ export function validateTargetRuleInput(raw: unknown): { ok: boolean; error?: st
   }
   const obj = raw as Record<string, unknown>
   const kch = cleanStr(obj.kch, 120)
+  if (obj.group !== undefined && (typeof obj.group !== 'string' || obj.group.length > 32 ||
+      ![obj.limit ?? 1, obj.priority ?? 1].every(value => typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 999))) {
+    return { ok: false, error: '组名最多 32 字，上限与优先级须为 1 至 999 的整数' }
+  }
   const kw = cleanStr(obj.kw, 120)
   const jxb = cleanStr(obj.jxb, 160)
   const jxbmc = cleanStr(obj.jxbmc, 160)
@@ -196,6 +201,9 @@ export function sanitizeSettings(
       return { ok: false, error: `第 ${i + 1} 条目标课程无效：${check.error}` }
     }
     const sanitized = sanitizeTargetRule(rawTargets[i], i)
+    if (sanitized?.group && targets.some(item => item.group === sanitized.group && item.limit !== sanitized.limit)) {
+      return { ok: false, error: '同一选课组的上限必须一致' }
+    }
     if (sanitized) targets.push(sanitized)
   }
 
@@ -265,6 +273,7 @@ export function buildCoreConfig(
     indexPath: settings.indexPath,
     gnmkdm: settings.gnmkdm,
     targets: settings.targets.map((t) => ({
+      ...(t.group ? { group: t.group, limit: t.limit, priority: t.priority } : {}),
       id: t.id,
       kch: t.kch,
       kw: t.kw,

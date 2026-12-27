@@ -103,6 +103,8 @@ function createMockApi(
     deleteProfile: vi.fn(async () => ({ ok: true })),
     getSettings: vi.fn(async () => structuredClone(settings)),
     rendererReady: vi.fn(async () => {}),
+    exportFile: vi.fn(async () => ({ ok: true })),
+    importProfile: vi.fn(async () => ({ ok: false })),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
       return { ok: true, settings: structuredClone(settings) }

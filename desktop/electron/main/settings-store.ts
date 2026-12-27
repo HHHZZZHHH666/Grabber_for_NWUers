@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { DesktopSettings, TabScopeMode, TargetRuleInput } from '../shared/types'
+import { readProfile } from './portable-data'
 import { DEFAULT_SETTINGS, sanitizeAccountProfiles, sanitizeSettings, sanitizeTargetRule } from './validation'
 import { computeScopeDir, inspectManualHoldsInDir, MANUAL_HOLDS_FILENAME, normalizeSiteBase, resolveScope, saveJsonAtomic } from './scope-store'
 
@@ -184,7 +185,22 @@ export class SettingsStore {
     }
   }
 
-  save(input: unknown): {
+  importProfile(text: string, name: string) {
+    try {
+      const current = this.load()
+      const next = readProfile(text, current, name, this.allowLocalHttp)
+      const scope = resolveScope(this.dataDir, next.base, next.accountScope)
+      if (!scope.confirmed || fs.existsSync(scope.storageDir) ||
+          current.accountProfiles.some(item => item.toLowerCase() === next.accountScope.toLowerCase())) {
+        return { ok: false, error: '档案已存在，请换一个新名称' }
+      }
+      return this.save(next, true)
+    } catch (error) {
+      return { ok: false, error: error instanceof SyntaxError ? '档案 JSON 格式不正确' : (error as Error).message }
+    }
+  }
+
+  save(input: unknown, importing = false): {
     ok: boolean
     settings?: DesktopSettings
     scopeChanged?: boolean
@@ -210,7 +226,7 @@ export class SettingsStore {
       next.accountProfiles = this.namesForSite(index, next.base, next.accountScope)
       next.accountScope = next.accountProfiles.find(name => name.toLowerCase() === next.accountScope.toLowerCase()) ?? next.accountScope
       if (nextScope.confirmed && nextScope.storageDir) {
-        if (scopeChanged) {
+        if (scopeChanged && !importing) {
           const existingScoped = this.loadScopeData(nextScope.storageDir)
           if (existingScoped) {
             next.tabScopeMode = existingScoped.tabScopeMode

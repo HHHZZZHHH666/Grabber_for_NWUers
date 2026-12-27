@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, safeStorage, shell, utilityProcess } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, utilityProcess } from 'electron'
+import { diagnosticLog, exportProfile } from './portable-data'
 import { LoginStore, type LoginInput } from './login-store'
 import { resolveScope } from './scope-store'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -248,6 +249,41 @@ function registerIpcHandlers(initialSettings: DesktopSettings) {
       ctrl.syncScope(res.settings)
     }
     return res
+  })
+
+  ipcMain.handle(IPC_CHANNELS.EXPORT_FILE, async (event, kind: string, logs?: LogEntry[]) => {
+    assertValidSender(event)
+    try {
+      if (kind !== 'profile' && kind !== 'logs') throw new Error()
+      const status = ctrl.getSnapshot()
+      const profile = kind === 'profile'
+      const content = profile ? exportProfile(store.load()) :
+        diagnosticLog(logs ?? [], app.getVersion(), status.phase, status.mode)
+      const ext = profile ? 'json' : 'txt'
+      const title = profile ? '导出当前档案' : '导出脱敏日志'
+      const result = await dialog.showSaveDialog(win!, {
+        title, defaultPath: 'Grabber-' + kind + '-' + Date.now() + '.' + ext,
+        filters: [{ name: title, extensions: [ext] }],
+      })
+      if (result.canceled || !result.filePath) return { ok: false }
+      if (path.extname(result.filePath).toLowerCase() !== '.' + ext) return { ok: false, error: '文件扩展名应为 .' + ext }
+      await fs.promises.writeFile(result.filePath, content, { encoding: 'utf8', flag: 'wx' })
+      return { ok: true }
+    } catch {
+      return { ok: false, error: '导出失败，请选择可写目录和未使用的文件名。' }
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.IMPORT_PROFILE, (event, text: string, name: string) => {
+    assertValidSender(event)
+    const status = ctrl.getSnapshot()
+    if (status.busy || status.unconfirmedWorkerExit || status.phase === 'stopping') {
+      return { ok: false, error: '请先停止任务再导入档案' }
+    }
+    pendingStartup = undefined
+    const result = store.importProfile(text, name)
+    if (result.ok && result.settings) ctrl.syncScope(result.settings)
+    return result
   })
 
   ipcMain.handle(IPC_CHANNELS.DELETE_PROFILE, (event, base: string, name: string, active: string) => {
