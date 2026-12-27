@@ -58,6 +58,12 @@ const api: GrabberDesktopApi = {
   getAppMeta() {
     return ipcRenderer.invoke(IPC_CHANNELS.GET_APP_META)
   },
+  checkForUpdate() {
+    return ipcRenderer.invoke(IPC_CHANNELS.CHECK_UPDATE)
+  },
+  downloadUpdate() {
+    return ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_UPDATE)
+  },
   onStatus(listener: (event: StatusEvent) => void) {
     const wrapped = (_event: IpcRendererEvent, payload: StatusEvent) => {
       listener(payload)

@@ -217,6 +217,15 @@ export interface AppMetaInfo {
   }
 }
 
+export interface UpdateInfo {
+  available: boolean
+  currentVersion: string
+  version?: string
+  releaseUrl?: string
+  publishedAt?: string
+  assetName?: string
+}
+
 export interface GrabberDesktopApi {
   exportFile(kind: 'profile' | 'logs', logs?: LogEntry[]): Promise<{ ok: boolean; error?: string }>
   importProfile(text: string, name: string): Promise<SaveSettingsResult>
@@ -234,6 +243,8 @@ export interface GrabberDesktopApi {
   clearManualHold(holdId: string): Promise<ClearManualHoldResult>
   getStatus(): Promise<StatusSnapshot>
   getAppMeta(): Promise<AppMetaInfo>
+  checkForUpdate(): Promise<UpdateInfo>
+  downloadUpdate(): Promise<{ ok: boolean; version?: string; error?: string }>
   onStatus(listener: (event: StatusEvent) => void): () => void
   onLog(listener: (entry: LogEntry) => void): () => void
 }
@@ -255,6 +266,8 @@ export const IPC_CHANNELS = {
   CLEAR_MANUAL_HOLD: 'grabber:clearManualHold',
   GET_STATUS: 'grabber:getStatus',
   GET_APP_META: 'grabber:getAppMeta',
+  CHECK_UPDATE: 'grabber:checkUpdate',
+  DOWNLOAD_UPDATE: 'grabber:downloadUpdate',
   EVENT_STATUS: 'grabber:event:status',
   EVENT_LOG: 'grabber:event:log',
 } as const

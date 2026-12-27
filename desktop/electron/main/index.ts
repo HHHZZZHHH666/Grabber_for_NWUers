@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, utilityProcess } from 'electron'
 import { diagnosticLog, exportProfile } from './portable-data'
+import { checkForUpdate, downloadVerifiedSetup } from './update-service'
 import { LoginStore, type LoginInput } from './login-store'
 import { resolveScope } from './scope-store'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -352,6 +353,27 @@ function registerIpcHandlers(initialSettings: DesktopSettings) {
   ipcMain.handle(IPC_CHANNELS.GET_APP_META, (event) => {
     assertValidSender(event)
     return loadAppMeta()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.CHECK_UPDATE, async (event) => {
+    assertValidSender(event)
+    return checkForUpdate(app.getVersion())
+  })
+
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_UPDATE, async (event) => {
+    assertValidSender(event)
+    const status = ctrl.getSnapshot()
+    if (status.busy || status.phase === 'stopping' || status.unconfirmedWorkerExit) {
+      return { ok: false, error: '请先停止任务再更新' }
+    }
+    try {
+      const result = await downloadVerifiedSetup(app.getVersion())
+      const error = await shell.openPath(result.filePath)
+      if (error) return { ok: false, error }
+      return { ok: true, version: result.version }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
   })
 }
 

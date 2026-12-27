@@ -21,6 +21,7 @@ import type {
   StatusSnapshot,
   TabScopeMode,
   TargetRuleInput,
+  UpdateInfo,
 } from '../electron/shared/types'
 import { getDesktopApi } from './services/desktop-client'
 const TargetFormModal = defineAsyncComponent(() => import('./components/TargetFormModal.vue'))
@@ -114,6 +115,8 @@ const settings = ref<DesktopSettings>(structuredClone(DEFAULT_CLIENT_SETTINGS))
 const status = ref<StatusSnapshot>(structuredClone(EMPTY_SNAPSHOT))
 const appMeta = ref<AppMetaInfo | null>(null)
 const initialized = ref(false)
+const updateInfo = ref<UpdateInfo | null>(null)
+const updateBusy = ref(false)
 
 // 每次打开默认模拟、冲突退课默认关闭，绝不从历史配置静默恢复正式提交或退课授权
 const runMode = ref<RunMode>('dry')
@@ -270,6 +273,33 @@ const liveQuerySummary = computed(() => {
 
 function setNotice(type: 'info' | 'success' | 'warning' | 'error', text: string) {
   noticeMessage.value = { type, text }
+}
+
+async function checkUpdate(showCurrent = false) {
+  updateBusy.value = true
+  try {
+    const info = await resolveApi().checkForUpdate()
+    updateInfo.value = info
+    if (info.available) setNotice('info', `发现新版本 v${info.version}，可下载并安装。`)
+    else if (showCurrent) setNotice('success', '当前已经是最新版本。')
+  } catch {
+    if (showCurrent) setNotice('error', '检查更新失败，请稍后重试。')
+  } finally {
+    updateBusy.value = false
+  }
+}
+
+async function installUpdate() {
+  updateBusy.value = true
+  try {
+    const result = await resolveApi().downloadUpdate()
+    if (result.ok) setNotice('success', `v${result.version} 安装包已校验并打开，请按安装向导完成更新。`)
+    else setNotice('error', result.error || '更新失败，请稍后重试。')
+  } catch {
+    setNotice('error', '更新失败，请稍后重试。')
+  } finally {
+    updateBusy.value = false
+  }
 }
 
 function appendLog(entry: LogEntry) {
@@ -723,6 +753,7 @@ onMounted(async () => {
     initialized.value = true
     await nextTick()
     await api.rendererReady()
+    void checkUpdate()
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     setNotice('error', `初始化桌面接口失败：${msg}`)
@@ -778,6 +809,16 @@ onUnmounted(() => {
               @click="openProfiles"
             >档案管理</NButton>
           </div>
+          <NButton
+            v-if="updateInfo?.available"
+            size="small"
+            type="primary"
+            data-testid="update-btn"
+            :loading="updateBusy"
+            :disabled="isBusy"
+            @click="installUpdate"
+          >更新到 v{{ updateInfo.version }}</NButton>
+          <NButton v-else size="small" quaternary :loading="updateBusy" data-testid="check-update-btn" @click="checkUpdate(true)">检查更新</NButton>
 
           <NTag
             :type="connectionMeta.type"

@@ -104,6 +104,8 @@ function createMockDesktopApi(initialSettings?: Partial<DesktopSettings>, initia
     rendererReady: vi.fn(async () => {}),
     exportFile: vi.fn(async () => ({ ok: true })),
     importProfile: vi.fn(async () => ({ ok: false })),
+    checkForUpdate: vi.fn(async () => ({ available: false, currentVersion: '0.1.4' })),
+    downloadUpdate: vi.fn(async () => ({ ok: true, version: '0.1.5' })),
     saveSettings: vi.fn(async (next: DesktopSettings) => {
       settings = structuredClone(next)
       savedSettingsHistory.push(structuredClone(next))
