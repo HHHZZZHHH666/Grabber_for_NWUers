@@ -29,6 +29,8 @@ export function getConnectionMeta(state: ConnectionState): StatusMeta {
 
 export function getPhaseMeta(phase: TaskPhase): StatusMeta {
   switch (phase) {
+    case 'scheduled':
+      return { label: '已定时', icon: '◷', type: 'info' }
     case 'waiting_login':
       return { label: '等待登录', icon: '◷', type: 'info' }
     case 'waiting_open':
@@ -126,6 +128,25 @@ export function formatTime(ts: number | null | undefined): string {
   if (Number.isNaN(d.getTime())) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+export function formatLogMessage(message: string): string {
+  let text = String(message ?? '')
+  const replacements: Array<[RegExp, string]> = [
+    [/\bkch_id\b/g, '课程编号'],
+    [/\bkch\b/g, '课程号'],
+    [/\bkcmc\b/g, '课程名称'],
+    [/\bkklxdm\b/g, '选课类别代码'],
+    [/\bjxb_id\b/g, '教学班编号'],
+    [/\bjxbmc\b/g, '教学班名称'],
+    [/\bjxb\b/g, '教学班标识'],
+    [/\brwlx\b/g, '任务类型'],
+    [/\bxkkz_id\b/g, '选课控制编号'],
+    [/\bxklc\b/g, '选课轮次'],
+    [/\bminSeat\b/g, '最低余量'],
+  ]
+  for (const [pattern, replacement] of replacements) text = text.replace(pattern, replacement)
+  return text
 }
 
 export function findDuplicateTarget(

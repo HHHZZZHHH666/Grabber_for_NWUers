@@ -1,4 +1,5 @@
 // desktop/worker/runner.cjs — 受管任务进程（CommonJS），复用根仓 grab.js
+// 接收 TaskController 的 runId、配置及可选分项 key，转发核心事件与命令结果。
 'use strict';
 
 var path = require('path');
@@ -23,6 +24,8 @@ function sendToParent(msg) {
 }
 
 var activeRun = null;
+// 每个档案独立记录最近切换时间，防止连续单项刷新因创建新实例而丢失冷却。
+var lastSwitchByScope = new Map();
 
 function createTaskLogger(cfg, logDir) {
   return notifyMod.makeLogger(cfg, {
@@ -50,6 +53,8 @@ function createInstance(payload) {
     cfg: cfg,
     dataDir: dataDir,
     storageDir: storageDir || undefined,
+    lastSwitchAt: lastSwitchByScope.get(storageDir) || 0,
+    onTabSwitch: function (time) { lastSwitchByScope.set(storageDir, time); },
     accountScope: accountScope,
     noPersist: !!payload.noPersist,
     logger: taskLogger,
@@ -206,7 +211,8 @@ async function handleCommand(msg) {
         allowLogin: !!msg.allowLogin,
         forceLogin: !!msg.forceLogin,
         queryCounts: msg.queryCounts !== false,
-        kklxdm: msg.kklxdm
+        kklxdm: msg.kklxdm,
+        tabKey: msg.tabKey
       });
       sendToParent({ type: 'response', requestId: requestId, ok: true, result: refRes });
     } catch (e) {

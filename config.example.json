@@ -16,6 +16,7 @@
     }
   ],
   "intervalSec": 2.5,
+  "tabSwitchIntervalSec": 0.7,
   "pageSize": 50,
   "maxPages": 10,
   "checkSeat": true,

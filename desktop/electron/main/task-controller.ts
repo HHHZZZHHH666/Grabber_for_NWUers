@@ -1,4 +1,7 @@
+// 为 main/index.ts 串行调度 worker/runner.cjs，输入为档案配置和运行参数，输出状态快照、日志与结果。
+// 依据 shared/types 和 grab.js 事件按 runId 合并数据，停止清理完成后才允许新任务。
 import fs from 'node:fs'
+import { COUNT_FILE, TabCountCache } from './tab-count-cache'
 import path from 'node:path'
 import type {
   ClearManualHoldResult,
@@ -6,9 +9,11 @@ import type {
   DesktopSettings,
   LogEntry,
   ManualHoldRecord,
+  RefreshTabsOptions,
   RefreshTabsResult,
   ScopeInfo,
   StartRunParams,
+  ScheduleRunParams,
   StartRunResult,
   StatusEvent,
   StatusSnapshot,
@@ -98,6 +103,7 @@ export function createInitialSnapshot(): StatusSnapshot {
     allDoneNotified: false,
     lastError: '',
     logs: [],
+    scheduledAt: null,
   }
 }
 
@@ -148,7 +154,15 @@ export class TaskController {
   private snapshot: StatusSnapshot = createInitialSnapshot()
   private activeRun: ActiveRunState | null = null
   private activeResolvedScope: ResolvedScope | null = null
+  private counts = new TabCountCache()
   private shuttingDown = false
+  private scheduledTimer: ReturnType<typeof setTimeout> | null = null
+  private scheduledRequest: {
+    runId: string
+    settings: DesktopSettings
+    params: StartRunParams
+    scheduledAt: number
+  } | null = null
 
   constructor(opts: {
     createWorker: WorkerFactory
@@ -183,7 +197,8 @@ export class TaskController {
       this.activeRun ||
       this.snapshot.busy ||
       this.hasUnconfirmedWorker() ||
-      (this.workerRec && !this.workerRec.exited)
+      (this.workerRec && !this.workerRec.exited) ||
+      Boolean(this.scheduledRequest)
     )
   }
 
@@ -224,6 +239,7 @@ export class TaskController {
     this.snapshot.activeScope = this.toPublicScope(resolved)
 
     if (scopeChanged) {
+      this.counts = new TabCountCache(resolved.confirmed ? resolved.storageDir : '')
       // 切换站点或账号后清除旧登录标记、分项、查询时间、目标状态和日志显示
       this.snapshot.connection = 'disconnected'
       this.snapshot.tabs = []
@@ -327,10 +343,12 @@ export class TaskController {
     }
     let error = ''
     try {
+      fs.rmSync(path.join(scope.storageDir, COUNT_FILE), { force: true })
       fs.rmSync(path.join(scope.storageDir, 'templates.json'), { force: true })
     } catch {
       error = '登录状态已清除，但查询缓存清理失败，请检查文件占用后重试。'
     }
+    this.counts = new TabCountCache(scope.storageDir)
     this.snapshot = {
       ...createInitialSnapshot(),
       activeScope: this.snapshot.activeScope,
@@ -427,6 +445,15 @@ export class TaskController {
   }
 
   private finalizeRun(run: ActiveRunState) {
+    // 停止或过期时也保留已经成功的各项计数，绝不从这里写入会话文件。
+    if (this.activeRun === run && run.operation === 'refreshTabs') {
+      delete this.snapshot.refreshProgress
+      try {
+        this.counts.flush()
+      } catch {
+        this.pushLog(run.runId, 'warn', '分项计数未能写入本地，本次仍可查看。')
+      }
+    }
     if (!run.finished) {
       run.finished = true
     }
@@ -787,11 +814,21 @@ export class TaskController {
       return
     }
     if (type === 'tabs') {
+      if (this.activeRun?.stopping) return
       if (Array.isArray(evt.tabs)) {
-        this.snapshot.tabs = (evt.tabs as TabInfo[]).map((t) => ({ ...t }))
+        this.snapshot.tabs = (evt.tabs as TabInfo[]).map(tab => this.counts.merge(tab))
         this.snapshot.tabsDiscoveredAt = typeof evt.discoveredAt === 'number' ? evt.discoveredAt : ts
       }
       this.emitStatus('tabs', runId, evt)
+      return
+    }
+    // 等待切换期间也展示进度，最终快照到达前逐项更新。
+    if (type === 'tab_query_start' && this.activeRun?.operation === 'refreshTabs') {
+      if (this.activeRun.stopping) return
+      this.snapshot.refreshProgress = {
+        activeKey: String(evt.tabKey), completed: Number(evt.completed), total: Number(evt.total),
+      }
+      this.emitStatus('tab_query_start', runId, evt)
       return
     }
     if (type === 'tab_query') {
@@ -810,8 +847,14 @@ export class TaskController {
         updatedAt: typeof evt.updatedAt === 'number' ? evt.updatedAt : ts,
         error: evt.error ? String(evt.error) : '',
       }
-      if (idx >= 0) this.snapshot.tabs[idx] = updatedTab
-      else this.snapshot.tabs.push(updatedTab)
+      const merged = this.counts.merge(updatedTab)
+      if (idx >= 0) this.snapshot.tabs[idx] = merged
+      else this.snapshot.tabs.push(merged)
+      const progress = this.snapshot.refreshProgress
+      if (progress && progress.activeKey === tabKey) {
+        progress.completed++
+        progress.activeKey = ''
+      }
       this.emitStatus('tab_query', runId, evt)
       return
     }
@@ -1034,7 +1077,7 @@ export class TaskController {
           this.snapshot.phaseMessage = res.message || '已登录'
           this.snapshot.connection = 'authenticated'
           if (Array.isArray(res.tabs)) {
-            this.snapshot.tabs = res.tabs
+            this.snapshot.tabs = res.tabs.map(tab => this.counts.merge(tab))
             this.snapshot.tabsDiscoveredAt = Date.now()
           }
         } else {
@@ -1068,7 +1111,7 @@ export class TaskController {
 
   async refreshTabs(
     settings: DesktopSettings,
-    opts?: { allowLogin?: boolean; forceLogin?: boolean }
+    opts?: RefreshTabsOptions
   ): Promise<RefreshTabsResult> {
     const gate = this.canStartNewOperation()
     if (!gate.ok) {
@@ -1086,6 +1129,10 @@ export class TaskController {
       }
     }
     this.syncScope(settings)
+    // 单项请求只接受当前档案已经发现的键，禁止空值退化为全量刷新。
+    if (opts?.tabKey !== undefined && (!opts.tabKey || !this.snapshot.tabs.some(tab => tab.key === opts.tabKey))) {
+      return { ok: false, error: '分项已变更，请刷新全部分项' }
+    }
     // 只读刷新分项：先使用自动发现配置，保留用户指定勾选
     const cfgRes = buildCoreConfig(
       settings,
@@ -1136,6 +1183,7 @@ export class TaskController {
           allowLogin: !!opts?.allowLogin,
           forceLogin: !!opts?.forceLogin,
           queryCounts: true,
+          tabKey: opts?.tabKey,
         },
         timeoutMs
       )
@@ -1150,6 +1198,7 @@ export class TaskController {
       }
       const res = (resp.result || {}) as RefreshTabsResult
       if (this.activeRun === run && !run.stopping) {
+        if (res.ok && Array.isArray(res.tabs)) res.tabs = res.tabs.map(tab => this.counts.merge(tab))
         this.finalizeRun(run)
         this.snapshot.busy = false
         this.snapshot.operation = 'none'
@@ -1161,6 +1210,8 @@ export class TaskController {
           this.snapshot.phaseMessage = res.error || '请先登录'
           this.snapshot.connection = 'expired'
         } else if (res.waitingOpen) {
+          this.snapshot.tabs = []
+          this.snapshot.tabsDiscoveredAt = null
           this.snapshot.phase = 'waiting_open'
           this.snapshot.phaseMessage = '已登录，当前等待选课开放'
           this.snapshot.connection = 'waiting_open'
@@ -1200,6 +1251,11 @@ export class TaskController {
   }
 
   async start(settings: DesktopSettings, params: StartRunParams): Promise<StartRunResult> {
+    // 正式与模拟启动都等待原 worker 确认停止，复用已有的超时和未退出保护。
+    if (this.activeRun?.operation === 'refreshTabs' && !this.activeRun.stopping) {
+      const stopped = await this.stop('开始任务，停止后台刷新')
+      if (!stopped.ok) return stopped
+    }
     const gate = this.canStartNewOperation()
     if (!gate.ok) {
       return { ok: false, error: gate.error }
@@ -1344,6 +1400,62 @@ export class TaskController {
     }
   }
 
+  async schedule(settings: DesktopSettings, params: ScheduleRunParams): Promise<StartRunResult> {
+    // 预约也占用互斥锁，先清理后台刷新，再校验定时时间。
+    if (this.activeRun?.operation === 'refreshTabs' && !this.activeRun.stopping) {
+      const stopped = await this.stop('设置定时任务，停止后台刷新')
+      if (!stopped.ok) return stopped
+    }
+    const gate = this.canStartNewOperation()
+    if (!gate.ok) return { ok: false, error: gate.error }
+    const scheduledAt = Number(params?.scheduledAt)
+    if (!Number.isFinite(scheduledAt) || scheduledAt <= Date.now()) {
+      return { ok: false, error: '定时时间必须晚于当前时间' }
+    }
+    const cfgRes = buildCoreConfig(settings, params, { allowLocalHttp: this.allowLocalHttp })
+    if (!cfgRes.ok || !cfgRes.cfg) return { ok: false, error: cfgRes.error || '启动参数无效' }
+    const scope = resolveScope(this.getDataDir(), String(cfgRes.cfg.base || settings.base), settings.accountScope)
+    if (!scope.confirmed || !scope.storageDir) {
+      return { ok: false, error: '请先确认或选择当前本地账号档案，避免与其他身份混用会话和待核对记录' }
+    }
+    this.syncScope(settings)
+
+    const runId = this.nextRunId('schedule')
+    const safeParams: StartRunParams = {
+      mode: params.mode,
+      autoDropOnConflict: Boolean(params.autoDropOnConflict),
+      checkSeat: params.checkSeat,
+      beep: params.beep,
+      tabScopeMode: params.tabScopeMode,
+      selectedKklxdm: params.selectedKklxdm,
+    }
+    this.scheduledRequest = { runId, settings: structuredClone(settings), params: safeParams, scheduledAt }
+    this.snapshot.runId = runId
+    this.snapshot.busy = true
+    this.snapshot.operation = 'run'
+    this.snapshot.mode = params.mode
+    this.snapshot.autoDropOnConflict = Boolean(params.autoDropOnConflict)
+    this.snapshot.phase = 'scheduled'
+    this.snapshot.scheduledAt = scheduledAt
+    const displayTime = new Date(scheduledAt).toLocaleString('zh-CN', { hour12: false })
+    this.snapshot.phaseMessage = `已安排于 ${displayTime} 开始${params.mode === 'live' ? '正式选课' : '模拟运行'}`
+    this.snapshot.lastError = ''
+    this.pushLog(runId, 'info', `已设置定时任务，将于 ${displayTime} 开始${params.mode === 'live' ? '正式选课' : '模拟运行'}`)
+    this.emitStatus('scheduled', runId, { scheduledAt })
+    this.scheduledTimer = setTimeout(() => {
+      const request = this.scheduledRequest
+      this.scheduledTimer = null
+      this.scheduledRequest = null
+      if (!request) return
+      this.snapshot.busy = false
+      this.snapshot.operation = 'none'
+      this.snapshot.scheduledAt = null
+      this.pushLog(request.runId, 'info', '定时时间已到，开始启动选课任务')
+      void this.start(request.settings, request.params).catch(() => {})
+    }, Math.min(scheduledAt - Date.now(), 2_147_000_000))
+    return { ok: true, runId }
+  }
+
   private markUnconfirmedWorkerExit(rec: WorkerRecord, runId: string, errMsg: string) {
     rec.unconfirmedExit = true
     rec.unconfirmedReason = errMsg
@@ -1357,6 +1469,20 @@ export class TaskController {
   }
 
   async stop(reason = '用户停止'): Promise<StopRunResult> {
+    if (this.scheduledRequest) {
+      if (this.scheduledTimer) clearTimeout(this.scheduledTimer)
+      const runId = this.scheduledRequest.runId
+      this.scheduledTimer = null
+      this.scheduledRequest = null
+      this.snapshot.busy = false
+      this.snapshot.operation = 'none'
+      this.snapshot.scheduledAt = null
+      this.snapshot.phase = 'stopped'
+      this.snapshot.phaseMessage = `${reason}（已取消定时任务）`
+      this.pushLog(runId, 'warn', `${reason}，已取消定时任务`)
+      this.emitStatus('stopped', runId)
+      return { ok: true }
+    }
     const run = this.activeRun
     if (!run) {
       // 若存在未确认退出的残留进程，允许重试强制清理并在确认退出后恢复

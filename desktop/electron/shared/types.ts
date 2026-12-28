@@ -1,9 +1,12 @@
+// 定义 Vue、preload 与 Electron 主进程的 IPC 请求、响应和状态快照。
+// 分项字段对应 grab.js 的 tabs、tab_query_start、tab_query 事件，由 TaskController 合并。
 export type TabScopeMode = 'auto' | 'specified'
 export type RunMode = 'dry' | 'live'
 export type BrowserChannel = 'chrome' | 'msedge' | ''
 
 export type TaskPhase =
   | 'idle'
+  | 'scheduled'
   | 'waiting_login'
   | 'waiting_open'
   | 'discovering'
@@ -99,11 +102,20 @@ export interface StartRunParams {
   selectedKklxdm?: string[]
 }
 
+// tabKey 只缩小本次只读查询范围，不改变正式任务的分项选择。
+export interface RefreshTabsOptions {
+  allowLogin?: boolean
+  forceLogin?: boolean
+  tabKey?: string
+}
+
+// cached 表示上一次成功计数，updatedAt 始终随该数字保留。
 export interface TabInfo {
   key: string
   kklxdm: string
   name: string
   count: number | null
+  cached?: boolean
   status: 'idle' | 'ok' | 'empty' | 'failed' | 'cooldown'
   updatedAt: number
   error?: string
@@ -138,6 +150,7 @@ export interface StatusSnapshot {
   phaseMessage: string
   connection: ConnectionState
   tabs: TabInfo[]
+  refreshProgress?: { activeKey: string; completed: number; total: number }
   tabsDiscoveredAt: number | null
   lastQueryAt: number | null
   currentTabName: string
@@ -150,6 +163,7 @@ export interface StatusSnapshot {
   allDoneNotified: boolean
   lastError: string
   logs: LogEntry[]
+  scheduledAt?: number | null
 }
 
 export interface StatusEvent {
@@ -196,6 +210,16 @@ export interface StartRunResult {
   error?: string
 }
 
+export interface ScheduleRunParams {
+  mode: RunMode
+  autoDropOnConflict: boolean
+  checkSeat?: boolean
+  beep?: boolean
+  tabScopeMode?: TabScopeMode
+  selectedKklxdm?: string[]
+  scheduledAt: number
+}
+
 export interface StopRunResult {
   ok: boolean
   error?: string
@@ -236,8 +260,9 @@ export interface GrabberDesktopApi {
   saveSettings(settings: DesktopSettings): Promise<SaveSettingsResult>
   deleteProfile(base: string, name: string, active: string): Promise<SaveSettingsResult>
   connect(opts?: { forceLogin?: boolean }): Promise<ConnectResult>
-  refreshTabs(opts?: { allowLogin?: boolean; forceLogin?: boolean }): Promise<RefreshTabsResult>
+  refreshTabs(opts?: RefreshTabsOptions): Promise<RefreshTabsResult>
   start(params: StartRunParams): Promise<StartRunResult>
+  schedule(params: ScheduleRunParams): Promise<StartRunResult>
   stop(reason?: string): Promise<StopRunResult>
   clearSession(scopeId: string): Promise<{ ok: boolean; error?: string; snapshot?: StatusSnapshot }>
   clearManualHold(holdId: string): Promise<ClearManualHoldResult>
@@ -261,6 +286,7 @@ export const IPC_CHANNELS = {
   CONNECT: 'grabber:connect',
   REFRESH_TABS: 'grabber:refreshTabs',
   START: 'grabber:start',
+  SCHEDULE: 'grabber:schedule',
   STOP: 'grabber:stop',
   CLEAR_SESSION: 'grabber:clearSession',
   CLEAR_MANUAL_HOLD: 'grabber:clearManualHold',

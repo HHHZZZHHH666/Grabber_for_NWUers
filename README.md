@@ -2,7 +2,9 @@
 
 适配正方教务系统 V-9.0 的非官方选课助手，针对 NWU 做了优化。其他使用正方 9.0 的高校也可试用，实际兼容性取决于学校配置。**Windows 桌面端**和 **Node.js 命令行版**均支持自动发现选课分项、按教师和时间筛选教学班、检查余量。首次使用请先在模拟模式核对结果。
 
-## [下载 Windows x64 公开测试版 v0.1.4](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.4)
+## [下载 Windows x64 公开测试版 v0.1.5](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/releases/tag/v0.1.5)
+
+本版修复了刷新分项时误报登录过期的问题。刷新时先显示分项列表，课程数量随后逐项更新。标有「上次」的数字是当前档案的历史计数。只想更新一个分项时，点击该行的刷新按钮即可。
 
 在「添加课程」中填写同一组名，即可设置多选一或多选 N 和组内优先级。留空的目标继续独立处理。「档案管理」支持导出、导入同一教务站点的课程和分项。遇到问题，可在「运行日志」导出脱敏 TXT，检查后附到 [GitHub Issue](https://github.com/HHHZZZHHH666/Grabber_for_NWUers/issues/new)。请勿上传档案 JSON、账号密码、登录状态文件或原始日志。
 

@@ -1,3 +1,4 @@
+// 将 Vue 调用转换为 electron/main/index.ts 的 IPC 消息，按 shared/types 暴露受限 API 和状态订阅。
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { IPC_CHANNELS } from '../shared/types'
@@ -5,6 +6,7 @@ import type {
   DesktopSettings,
   GrabberDesktopApi,
   LogEntry,
+  ScheduleRunParams,
   StartRunParams,
   StatusEvent,
 } from '../shared/types'
@@ -37,11 +39,15 @@ const api: GrabberDesktopApi = {
   connect(opts?: { forceLogin?: boolean }) {
     return ipcRenderer.invoke(IPC_CHANNELS.CONNECT, opts ?? {})
   },
-  refreshTabs(opts?: { allowLogin?: boolean; forceLogin?: boolean }) {
+  // 主进程校验可选的单项 key，未指定时刷新全部。
+  refreshTabs(opts) {
     return ipcRenderer.invoke(IPC_CHANNELS.REFRESH_TABS, opts ?? {})
   },
   start(params: StartRunParams) {
     return ipcRenderer.invoke(IPC_CHANNELS.START, params)
+  },
+  schedule(params: ScheduleRunParams) {
+    return ipcRenderer.invoke(IPC_CHANNELS.SCHEDULE, params)
   },
   stop(reason?: string) {
     return ipcRenderer.invoke(IPC_CHANNELS.STOP, reason)

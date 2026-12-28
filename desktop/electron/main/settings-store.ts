@@ -1,4 +1,7 @@
+// Electron 主进程用 SettingsStore 读写站点和档案配置，依赖 validation 校验与 scope-store 隔离目录。
+// 删除档案时只移除已知文件，包含 TaskController 保存的分项计数。
 import fs from 'node:fs'
+import { COUNT_FILE } from './tab-count-cache'
 import path from 'node:path'
 import type { DesktopSettings, TabScopeMode, TargetRuleInput } from '../shared/types'
 import { readProfile } from './portable-data'
@@ -12,7 +15,7 @@ interface ScopeProfileData {
 }
 
 const SCOPE_SETTINGS_FILENAME = 'scope-settings.json'
-const PROFILE_FILES = new Set([SCOPE_SETTINGS_FILENAME, MANUAL_HOLDS_FILENAME, 'state.json', 'templates.json', 'grab.log', 'auto-login.json'])
+const PROFILE_FILES = new Set([SCOPE_SETTINGS_FILENAME, MANUAL_HOLDS_FILENAME, COUNT_FILE, 'state.json', 'templates.json', 'grab.log', 'auto-login.json'])
 
 interface ProfileIndex {
   bySite: Record<string, string[]>

@@ -1,4 +1,6 @@
 // grab.js — 选课抢课独立工具主流程（已针对 NWU 正方教务 9.0 适配加固）
+// CLI 和 desktop/worker/runner.cjs 传入配置与档案，createGrabber 返回任务接口。切页间隔由 cfg.tabSwitchIntervalSec（秒）指定。
+// 分项由 lib/discovery 解析，tabs / tab_query_start / tab_query 事件供桌面 TaskController 消费。
 //
 // 流程：载入配置/模板/会话 → （无会话则）弹出浏览器登录 + 采集页面隐藏参数/页签/请求模板 →
 // 保存会话 → 用纯 HTTP 请求（带 JSESSIONID/route cookie + ?gnmkdm=N253512）跑抢课循环。
@@ -126,6 +128,10 @@ function validateConfig(rawCfg) {
   cfg.dryRun = resolveStrictBool(cfg, 'dryRun', true);
   cfg.autoDropOnConflict = resolveStrictBool(cfg, 'autoDropOnConflict', false);
   cfg.checkSeat = resolveStrictBool(cfg, 'checkSeat', true);
+  // 兼容未配置间隔的旧档案，非法值沿用默认值，避免影响分项查询。
+  if (!Number.isFinite(cfg.tabSwitchIntervalSec) || cfg.tabSwitchIntervalSec < 0) {
+    cfg.tabSwitchIntervalSec = 0.7;
+  }
   matchLib.validateTargets(cfg.targets);
   return cfg;
 }
@@ -677,11 +683,12 @@ function createGrabber(options) {
     minSeat: Math.max(1, parseInt(cfg.minSeat, 10) || 1),
     autoDropOnConflict: cfg.autoDropOnConflict,
     interval: cfg.intervalSec >= 1 ? cfg.intervalSec : 2.5,
+    tabSwitchIntervalMs: Math.round(cfg.tabSwitchIntervalSec * 1000),
     pageSize: Math.max(10, parseInt(cfg.pageSize, 10) || 50),
     maxPages: Math.max(1, parseInt(cfg.maxPages, 10) || 10),
     kklxdm: kklxOverrideStr,
     activeTabKey: '',
-    lastSwitchAt: 0,
+    lastSwitchAt: options.lastSwitchAt || 0,
     tabParams: {},          // 从 zzxkyzb_cxZzxkYzbDisplay.html 返回 HTML 解析出的当前页签隐藏参数
     tabCooldown: {},        // tabKey -> 时间戳（单页签切换/查询失败冷却，不阻塞其他页签）
     claim: {},              // courseKey -> true（仅明确成功或核实已选时置 true）
@@ -857,6 +864,15 @@ async function makeRequestContext() {
   return await getPlaywright().request.newContext(opts);
 }
 
+async function persistRequestContextState(rc) {
+  if (noPersist || !rc || typeof rc.storageState !== 'function') return;
+  try {
+    await rc.storageState({ path: resolveDataPath(cfg.stateFile || 'state.json') });
+  } catch (e) {
+    log('[会话保存] 刷新后的登录状态未能写回本地，将在下次刷新时重试: ' + (e && e.message ? e.message : String(e)), 'warn');
+  }
+}
+
 /* ---------------------------- 请求与响应解析 ---------------------------- */
 
 function parseRes(text) {
@@ -867,7 +883,7 @@ function parseRes(text) {
 
 function looksLikeLoginHtml(html) {
   var s = String(html || '');
-  return /login_slogin|id=["']yhm["']|id=["']csrftoken["']|用户登录/i.test(s);
+  return /login_slogin|id=["']yhm["']|用户登录/i.test(s);
 }
 
 async function apiPost(rc, pathname, obj, opts) {
@@ -923,7 +939,7 @@ async function tryDiscoverRuntime(rc, reason) {
   var indexPathWithLayout = cfg.indexPath + '?gnmkdm=' + cfg.gnmkdm + '&layout=default';
   var html = await apiGetHtml(rc, indexPathWithLayout);
   if (!html) return { ok: false, tabCount: 0 };
-  var res = discovery.ingestIndexHtml(html);
+  var res = discovery.ingestIndexHtml(html, reason === 'refresh_tabs');
   discovery.syncToTemplates(templates);
   if (res.parsedTabCount > 0) {
     log('[自动发现] 已从选课页自动发现 ' + res.parsedTabCount + ' 个候选页签: ' +
@@ -1476,9 +1492,9 @@ async function ensureServerTab(rc, tabOrKklxdm) {
     return state.tabParams || {};
   }
 
-  // 正方 9.0 页签切换有 5 秒服务端/前端冷却限制
+  // 从上次切换请求结束时计时，只补足剩余间隔，单页签失败冷却独立处理。
   if (state.lastSwitchAt) {
-    var wait = 5200 - (now() - state.lastSwitchAt);
+    var wait = state.tabSwitchIntervalMs - (now() - state.lastSwitchAt);
     if (wait > 0) await sleep(wait);
   }
   if (state.stopped) throw new CancelledError('切换页签等待期间已停止');
@@ -1490,6 +1506,8 @@ async function ensureServerTab(rc, tabOrKklxdm) {
     html = await apiPost(rc, '/xsxk/zzxkyzb_cxZzxkYzbDisplay.html', p, { expectHtml: true });
   } finally {
     state.lastSwitchAt = now();
+    // 桌面每条命令新建实例，连续刷新和切换任务仍须遵守同一档案的切页间隔。
+    if (options.onTabSwitch) options.onTabSwitch(state.lastSwitchAt);
   }
   state.activeTabKey = tab.key;
   templates.xkkz = tab.xkkz_id;
@@ -2627,11 +2645,17 @@ async function connect(connectOpts) {
   }
 }
 
-async function queryTabsReadOnly(rc, kklxFilter) {
+// 单项按完整 key 匹配，避免同类别的多条分项被一起查询。进度先于等待和网络请求发送。
+async function queryTabsReadOnly(rc, kklxFilter, tabKey) {
   var candidateTabs = discovery.getCandidateTabs(kklxFilter);
+  if (tabKey) {
+    candidateTabs = candidateTabs.filter(function (candidate) { return candidate.key === tabKey; });
+    if (!candidateTabs.length) throw new Error('当前分项已变更，请刷新全部分项');
+  }
   for (var i = 0; i < candidateTabs.length; i++) {
     if (state.stopped) throw new CancelledError('刷新分项已取消');
     var tab = candidateTabs[i];
+    emitEvent('tab_query_start', { tabKey: tab.key, completed: i, total: candidateTabs.length });
     try {
       var tp = await ensureServerTab(rc, tab);
       if (state.stopped) throw new CancelledError('刷新分项已取消');
@@ -2668,6 +2692,7 @@ async function refreshTabs(refreshOpts) {
     return { ok: false, cancelled: true, tabs: [], updatedAt: now(), error: '任务已取消' };
   }
   var rc = null;
+  var sessionStateConfirmed = false;
   try {
     setPhase('discovering', '正在发现选课分项…');
     if (refreshOpts.rc) {
@@ -2692,8 +2717,10 @@ async function refreshTabs(refreshOpts) {
     if (state.stopped) throw new CancelledError('刷新分项已取消');
     activeRc = rc;
 
+    // 发现阶段先发布列表，计数仍在同一上下文中串行完成，取消和过期沿用原清理路径。
     var discRes = await tryDiscoverRuntime(rc, 'refresh_tabs');
-    if (discRes && discRes.isNotOpen && !discovery.getCandidateTabs().length) {
+    if (discRes && discRes.isNotOpen && !discRes.parsedTabCount) {
+      sessionStateConfirmed = true;
       setPhase('waiting_open', '登录有效，当前未开放选课');
       emitEvent('login', { status: 'waiting_open', message: '登录有效，当前未开放选课' });
       return { ok: true, waitingOpen: true, cancelled: false, tabs: [], updatedAt: now() };
@@ -2701,9 +2728,11 @@ async function refreshTabs(refreshOpts) {
     if (!state.stopped && discovery.getCandidateTabs().length) {
       saveTemplatesToDisk();
     }
-    if (refreshOpts.queryCounts !== false && discovery.getCandidateTabs(refreshOpts.kklxdm).length) {
-      await queryTabsReadOnly(rc, refreshOpts.kklxdm);
+    if (refreshOpts.queryCounts !== false) {
+      await queryTabsReadOnly(rc, refreshOpts.kklxdm, refreshOpts.tabKey);
     }
+    if (state.stopped) throw new CancelledError('刷新分项已取消');
+    sessionStateConfirmed = true;
     var tabs = emitTabsSnapshot('refresh_tabs');
     setPhase('idle', '分项已更新');
     return { ok: true, cancelled: false, tabs: tabs, updatedAt: now() };
@@ -2722,6 +2751,7 @@ async function refreshTabs(refreshOpts) {
     return { ok: false, cancelled: false, tabs: discovery.getCandidateTabs().map(toPublicTab), updatedAt: now(), error: msg };
   } finally {
     if (rc && !refreshOpts.rc) {
+      if (sessionStateConfirmed) await persistRequestContextState(rc);
       if (activeRc === rc) activeRc = null;
       await disposeRc(rc);
     }

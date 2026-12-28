@@ -1,3 +1,5 @@
+// 桌面入口校验 preload 的 IPC 参数，向 TaskController 派发任务并向 Vue 推送共享状态。
+// 消息依据 shared/types，持久化与任务隔离由 SettingsStore、scope-store 负责。
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, utilityProcess } from 'electron'
 import { diagnosticLog, exportProfile } from './portable-data'
 import { checkForUpdate, downloadVerifiedSetup } from './update-service'
@@ -13,6 +15,8 @@ import type {
   AppMetaInfo,
   DesktopSettings,
   LogEntry,
+  RefreshTabsOptions,
+  ScheduleRunParams,
   StartRunParams,
   StatusEvent,
 } from '../shared/types'
@@ -242,7 +246,17 @@ function registerIpcHandlers(initialSettings: DesktopSettings) {
   ipcMain.handle(IPC_CHANNELS.SAVE_SETTINGS, (event, rawSettings: DesktopSettings) => {
     assertValidSender(event)
     pendingStartup = undefined
-    if (ctrl.getSnapshot().busy) {
+    const status = ctrl.getSnapshot()
+    // 只读刷新允许保存课程目标。用当前配置重建输入，禁止同时切换档案或站点。
+    if (status.busy && status.operation === 'refreshTabs' && status.phase !== 'stopping' && !status.unconfirmedWorkerExit) {
+      const current = store.load()
+      if (rawSettings.base !== current.base || rawSettings.accountScope !== current.accountScope ||
+          currentScope().scopeId !== status.activeScope.scopeId || !Array.isArray(rawSettings.targets)) {
+        return { ok: false, error: '刷新期间只能编辑当前档案的目标课程' }
+      }
+      return store.save({ ...current, targets: rawSettings.targets })
+    }
+    if (status.busy) {
       return { ok: false, error: '任务运行中已锁定配置，请先停止后再修改' }
     }
     const res = store.save(rawSettings)
@@ -308,13 +322,14 @@ function registerIpcHandlers(initialSettings: DesktopSettings) {
 
   ipcMain.handle(
     IPC_CHANNELS.REFRESH_TABS,
-    async (event, opts?: { allowLogin?: boolean; forceLogin?: boolean }) => {
+    async (event, opts?: RefreshTabsOptions) => {
       assertValidSender(event)
       pendingStartup = undefined
       const settings = store.load()
       return ctrl.refreshTabs(settings, {
         allowLogin: Boolean(opts?.allowLogin),
         forceLogin: Boolean(opts?.forceLogin),
+        tabKey: opts?.tabKey,
       })
     }
   )
@@ -324,6 +339,13 @@ function registerIpcHandlers(initialSettings: DesktopSettings) {
     pendingStartup = undefined
     const settings = store.load()
     return ctrl.start(settings, params)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.SCHEDULE, async (event, params: ScheduleRunParams) => {
+    assertValidSender(event)
+    pendingStartup = undefined
+    const settings = store.load()
+    return ctrl.schedule(settings, params)
   })
 
   ipcMain.handle(IPC_CHANNELS.STOP, async (event, reason?: string) => {

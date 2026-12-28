@@ -1,3 +1,5 @@
+<!-- 桌面选课主界面从 preload 获取 shared/types 快照，向 TaskController 发送只读刷新和任务请求。
+     分项进度由主进程提供，界面只展示计数，不自行切换服务端分项。 -->
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
@@ -18,6 +20,7 @@ import type {
   LogEntry,
   ManualHoldRecord,
   RunMode,
+  ScheduleRunParams,
   StatusSnapshot,
   TabScopeMode,
   TargetRuleInput,
@@ -37,6 +40,7 @@ import {
   getConnectionMeta,
   getPhaseMeta,
   getTargetStatusMeta,
+  formatLogMessage,
   isValidHttpsUrl,
 } from './utils/format'
 
@@ -125,6 +129,8 @@ const autoDropOnConflict = ref(false)
 const visibleLogs = ref<LogEntry[]>([])
 const logContainerRef = ref<HTMLDivElement | null>(null)
 const noticeMessage = ref<{ type: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null)
+const scheduledTime = ref('')
+const pendingStartAction = ref<'now' | 'scheduled'>('now')
 
 const showTargetModal = ref(false)
 const editingRule = ref<TargetRuleInput | null>(null)
@@ -204,6 +210,17 @@ let unsubLog: (() => void) | null = null
 
 const isBusy = computed(() => status.value.busy)
 const isStopping = computed(() => status.value.phase === 'stopping')
+// 只读刷新不占用目标编辑和启动入口，清理期间仍保留全局锁。
+const refreshing = computed(() => isBusy.value && status.value.operation === 'refreshTabs' &&
+  !isStopping.value && !status.value.unconfirmedWorkerExit)
+const taskLocked = computed(() => isBusy.value && !refreshing.value)
+const refreshPending = ref(false)
+const refreshLabel = computed(() => {
+  const progress = status.value.refreshProgress
+  if (!progress) return '正在获取分项列表…'
+  const current = status.value.tabs.find(tab => tab.key === progress.activeKey)
+  return `更新教学班数量 ${progress.completed}/${progress.total}${current ? ' · ' + current.name : ''}`
+})
 const connectionMeta = computed(() => getConnectionMeta(status.value.connection))
 const phaseMeta = computed(() => getPhaseMeta(status.value.phase))
 
@@ -228,7 +245,7 @@ const startBlockReason = computed(() => {
   if (status.value.unconfirmedWorkerExit) {
     return '上一轮任务进程尚未确认退出，请先点击「重试停止清理」或等待原进程退出'
   }
-  if (isBusy.value) return '任务正在运行中'
+  if (taskLocked.value) return '任务正在运行中'
   if (!hasValidBase.value) return '请先在设置中填写有效的教务系统 HTTPS 地址'
   if (!hasConfirmedAccount.value) return '请先确认或选择当前本地账号档案'
   if (runMode.value === 'live' && status.value.manualHoldStorageError) {
@@ -246,6 +263,9 @@ const startBlockReason = computed(() => {
 const canStart = computed(() => !startBlockReason.value)
 
 const primaryStartLabel = computed(() => {
+  if (isBusy.value && status.value.phase === 'scheduled') {
+    return status.value.mode === 'live' ? '已安排正式选课…' : '已安排模拟运行…'
+  }
   if (isBusy.value && status.value.operation === 'run') {
     return status.value.mode === 'live' ? '正式选课运行中…' : '模拟运行中…'
   }
@@ -254,7 +274,7 @@ const primaryStartLabel = computed(() => {
 
 const connectBtnLabel = computed(() => {
   if (status.value.operation === 'connect') return '登录中…'
-  if (status.value.operation === 'refreshTabs') return '刷新中…'
+  if (status.value.operation === 'refreshTabs' || refreshPending.value) return '刷新中…'
   if (status.value.connection === 'authenticated') return '刷新分项'
   if (status.value.connection === 'waiting_open') return '刷新分项'
   return autoLoginEnabled.value ? '自动登录' : '使用浏览器登录'
@@ -303,7 +323,7 @@ async function installUpdate() {
 }
 
 function appendLog(entry: LogEntry) {
-  visibleLogs.value.push(entry)
+  visibleLogs.value.push({ ...entry, msg: formatLogMessage(entry.msg) })
   if (visibleLogs.value.length > 500) {
     visibleLogs.value.splice(0, visibleLogs.value.length - 500)
   }
@@ -368,13 +388,13 @@ async function handleBeepToggle(checked: boolean) {
 }
 
 function openAddTarget() {
-  if (isBusy.value) return
+  if (taskLocked.value) return
   editingRule.value = null
   showTargetModal.value = true
 }
 
 function openEditTarget(rule: TargetRuleInput) {
-  if (isBusy.value) return
+  if (taskLocked.value) return
   editingRule.value = clonePlain(rule)
   showTargetModal.value = true
 }
@@ -396,7 +416,7 @@ async function handleSaveTarget(rule: TargetRuleInput) {
 }
 
 async function handleDeleteTarget(rule: TargetRuleInput) {
-  if (isBusy.value) return
+  if (taskLocked.value) return
   const next = clonePlain(settings.value)
   next.targets = next.targets.filter((t) => t.id !== rule.id)
   const ok = await persistSettings(next, true)
@@ -577,8 +597,9 @@ async function confirmClearSession() {
   }
 }
 
-async function handleConnectOrRefresh(forceLogin = false) {
-  if (isBusy.value) return
+// 全量与单项共用刷新入口。IPC 快照到达前先锁住按钮，不允许重复发起。
+async function handleConnectOrRefresh(forceLogin = false, tabKey?: string) {
+  if (isBusy.value || refreshPending.value) return
   if (!hasValidBase.value) {
     showSettingsModal.value = true
     setNotice('warning', '请先填写 NWU 教务系统 HTTPS 地址')
@@ -600,13 +621,26 @@ async function handleConnectOrRefresh(forceLogin = false) {
       setNotice('success', res.message || '会话已验证，登录成功')
     }
   } else {
-    const res = await api.refreshTabs({ allowLogin: false })
-    if (res.needsLogin) {
-      setNotice('warning', '当前会话已失效，请重新点击「使用浏览器登录」')
-    } else if (!res.ok && !res.cancelled) {
-      setNotice('error', res.error || '刷新分项失败')
-    } else if (res.ok) {
-      setNotice('success', `分项已更新，共发现 ${res.tabs?.length ?? 0} 个分项`)
+    refreshPending.value = true
+    try {
+      const res = await api.refreshTabs({ allowLogin: false, tabKey })
+      if (res.cancelled) return
+      if (res.needsLogin) {
+        setNotice('warning', '当前会话已失效，请重新登录')
+      } else if (!res.ok) {
+        setNotice('error', res.error || '刷新分项失败')
+      } else if (res.waitingOpen) {
+        setNotice('info', '已登录，当前等待选课开放')
+      } else {
+        const results = (res.tabs || []).filter(tab => !tabKey || tab.key === tabKey)
+        const failed = results.filter(tab => tab.status === 'failed')
+        if (failed.length) setNotice('warning', `${failed.map(tab => tab.name).join('、')}查询失败，可单独重试`)
+        else setNotice('success', tabKey ? `${results[0]?.name || '该分项'}已更新` : `分项已更新，共发现 ${results.length} 个分项`)
+      }
+    } catch {
+      setNotice('error', '刷新分项失败，请稍后重试')
+    } finally {
+      refreshPending.value = false
     }
   }
 }
@@ -615,24 +649,52 @@ async function executeStart() {
   showLiveConfirm.value = false
   noticeMessage.value = null
   const api = resolveApi()
-  const res = await api.start(clonePlain({
+  const params = clonePlain({
     mode: runMode.value,
     autoDropOnConflict: runMode.value === 'live' ? autoDropOnConflict.value : false,
     checkSeat: settings.value.checkSeat,
     beep: settings.value.beep,
     tabScopeMode: settings.value.tabScopeMode,
     selectedKklxdm: settings.value.selectedKklxdm,
-  }))
+  })
+  const res = pendingStartAction.value === 'scheduled'
+    ? await api.schedule({
+      ...params,
+      scheduledAt: new Date(scheduledTime.value).getTime(),
+    } as ScheduleRunParams)
+    : await api.start(params)
   if (!res.ok) {
     setNotice('error', res.error || '启动失败')
+  } else if (pendingStartAction.value === 'scheduled') {
+    setNotice('success', '定时任务已设置，程序会在指定时间自动开始。')
   }
+  pendingStartAction.value = 'now'
 }
 
 function handleStartClick() {
+  pendingStartAction.value = 'now'
   if (!canStart.value) {
     if (startBlockReason.value) setNotice('warning', startBlockReason.value)
     return
   }
+  if (runMode.value === 'live') {
+    showLiveConfirm.value = true
+    return
+  }
+  void executeStart()
+}
+
+function handleScheduleClick() {
+  if (!canStart.value) {
+    if (startBlockReason.value) setNotice('warning', startBlockReason.value)
+    return
+  }
+  const timestamp = new Date(scheduledTime.value).getTime()
+  if (!scheduledTime.value || !Number.isFinite(timestamp) || timestamp <= Date.now()) {
+    setNotice('warning', '请选择一个晚于当前时间的定时开始时间')
+    return
+  }
+  pendingStartAction.value = 'scheduled'
   if (runMode.value === 'live') {
     showLiveConfirm.value = true
     return
@@ -701,7 +763,7 @@ function handleClearLogs() {
 }
 
 function handleModeChange(mode: RunMode) {
-  if (isBusy.value) return
+  if (taskLocked.value) return
   runMode.value = mode
   if (mode === 'dry') {
     autoDropOnConflict.value = false
@@ -733,7 +795,14 @@ onMounted(async () => {
     ])
     settings.value = loadedSettings
     status.value = snap
-    visibleLogs.value = Array.isArray(snap.logs) ? snap.logs.slice(-500) : []
+    visibleLogs.value = Array.isArray(snap.logs)
+      ? snap.logs.slice(-500).map((entry) => ({ ...entry, msg: formatLogMessage(entry.msg) }))
+      : []
+    if (snap.scheduledAt) {
+      const d = new Date(snap.scheduledAt)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      scheduledTime.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
     if (snap.busy) {
       runMode.value = snap.mode
       autoDropOnConflict.value = snap.autoDropOnConflict
@@ -834,7 +903,7 @@ onUnmounted(() => {
             size="small"
             type="primary"
             secondary
-            :disabled="isBusy"
+            :disabled="isBusy || refreshPending"
             data-testid="connect-refresh-btn"
             @click="handleConnectOrRefresh(false)"
           >
@@ -1036,12 +1105,13 @@ onUnmounted(() => {
               </label>
             </div>
 
+            <span v-if="refreshing || refreshPending" class="tab-progress" role="status" data-testid="refresh-progress">{{ refreshLabel }}</span>
             <span class="tab-count-note">数字为教学班记录数，并非剩余名额</span>
           </div>
 
           <div class="tab-chips" data-testid="tab-list">
             <template v-if="status.tabs.length > 0">
-              <label
+              <div
                 v-for="tab in status.tabs"
                 :key="tab.key || tab.kklxdm"
                 class="tab-chip"
@@ -1052,17 +1122,30 @@ onUnmounted(() => {
                   'tab-chip-failed': tab.status === 'failed',
                 }"
               >
-                <input
-                  v-if="settings.tabScopeMode === 'specified'"
-                  type="checkbox"
-                  :checked="settings.selectedKklxdm.includes(tab.kklxdm)"
-                  :disabled="isBusy"
-                  @change="handleToggleKklxdm(tab.kklxdm, ($event.target as HTMLInputElement).checked)"
-                />
-                <span class="tab-chip-name">{{ tab.name }}</span>
-                <span class="tab-chip-code">({{ tab.kklxdm }})</span>
-                <span class="tab-chip-count">{{ formatTabCount(tab) }}</span>
-              </label>
+                <label class="tab-details">
+                  <input
+                    v-if="settings.tabScopeMode === 'specified'"
+                    type="checkbox"
+                    :checked="settings.selectedKklxdm.includes(tab.kklxdm)"
+                    :disabled="isBusy"
+                    @change="handleToggleKklxdm(tab.kklxdm, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="tab-chip-name">{{ tab.name }}</span>
+                  <span class="tab-chip-code">({{ tab.kklxdm }})</span>
+                  <span class="tab-chip-count" :title="tab.count !== null ? '上次成功查询 ' + new Date(tab.updatedAt).toLocaleString('zh-CN') : undefined">
+                    {{ tab.cached ? tab.count + ' 条' : formatTabCount(tab) }}
+                    <small v-if="tab.cached" class="tab-history">上次 {{ formatTime(tab.updatedAt) }}</small>
+                    <small v-if="tab.cached && tab.status === 'failed'">查询失败</small>
+                  </span>
+                </label>
+                <!-- 独立于勾选标签，点击刷新不能改变指定分项范围。 -->
+                <button type="button" class="refresh-one" :data-testid="'refresh-tab-' + tab.kklxdm"
+                  :title="'只刷新' + tab.name" :aria-label="'只刷新' + tab.name"
+                  :disabled="isBusy || refreshPending || status.connection !== 'authenticated'"
+                  @click="handleConnectOrRefresh(false, tab.key)">
+                  <span aria-hidden="true" :class="{ 'refresh-active': status.refreshProgress?.activeKey === tab.key }">↻</span>
+                </button>
+              </div>
             </template>
             <div v-else class="tab-empty-hint">
               尚未发现分项（未查询显示“—”）。点击上方「{{ connectBtnLabel }}」获取真实开放类别；自动发现模式下无需手填类别代码。
@@ -1090,7 +1173,7 @@ onUnmounted(() => {
               size="small"
               type="primary"
               secondary
-              :disabled="isBusy"
+              :disabled="taskLocked"
               data-testid="add-target-btn"
               @click="openAddTarget"
             >
@@ -1171,7 +1254,7 @@ onUnmounted(() => {
                         size="tiny"
                         quaternary
                         type="primary"
-                        :disabled="isBusy"
+                        :disabled="taskLocked"
                         :aria-label="`编辑 ${formatCourseLabel(rule).primary}`"
                         @click="openEditTarget(rule)"
                       >
@@ -1181,7 +1264,7 @@ onUnmounted(() => {
                         size="tiny"
                         quaternary
                         type="error"
-                        :disabled="isBusy"
+                        :disabled="taskLocked"
                         :aria-label="`删除 ${formatCourseLabel(rule).primary}`"
                         @click="handleDeleteTarget(rule)"
                       >
@@ -1207,7 +1290,7 @@ onUnmounted(() => {
                     name="runMode"
                     value="dry"
                     :checked="runMode === 'dry'"
-                    :disabled="isBusy"
+                    :disabled="taskLocked"
                     data-testid="mode-dry"
                     @change="handleModeChange('dry')"
                   />
@@ -1219,7 +1302,7 @@ onUnmounted(() => {
                     name="runMode"
                     value="live"
                     :checked="runMode === 'live'"
-                    :disabled="isBusy"
+                    :disabled="taskLocked"
                     data-testid="mode-live"
                     @change="handleModeChange('live')"
                   />
@@ -1280,7 +1363,7 @@ onUnmounted(() => {
                 data-testid="stop-btn"
                 @click="handleStopClick"
               >
-                {{ isStopping ? '停止中…' : (status.unconfirmedWorkerExit ? '重试停止清理' : '停止') }}
+                {{ isStopping ? '停止中…' : (status.unconfirmedWorkerExit ? '重试停止清理' : refreshing ? '停止刷新' : '停止') }}
               </NButton>
             </div>
 
@@ -1291,6 +1374,27 @@ onUnmounted(() => {
               </NTag>
               <span class="runtime-meta">{{ liveQuerySummary }}</span>
             </div>
+          </div>
+
+          <div class="schedule-row" data-testid="schedule-controls">
+            <label class="schedule-label" for="scheduled-start-time">定时开始</label>
+            <input
+              id="scheduled-start-time"
+              v-model="scheduledTime"
+              type="datetime-local"
+              class="schedule-input"
+              :disabled="taskLocked"
+              data-testid="scheduled-start-time"
+            />
+            <NButton
+              size="small"
+              secondary
+              type="primary"
+              :disabled="!canStart || !scheduledTime"
+              data-testid="schedule-start-btn"
+              @click="handleScheduleClick"
+            >定时开始</NButton>
+            <span class="schedule-hint">到点后自动启动当前运行模式，程序需保持打开</span>
           </div>
         </section>
 
@@ -1333,7 +1437,7 @@ onUnmounted(() => {
               :class="`log-level-${entry.level}`"
             >
               <span class="log-ts">[{{ formatTime(entry.ts) }}]</span>
-              <span class="log-msg">{{ entry.msg }}</span>
+              <span class="log-msg">{{ formatLogMessage(entry.msg) }}</span>
             </div>
           </div>
         </section>
@@ -1829,6 +1933,35 @@ onUnmounted(() => {
   color: #374151;
 }
 
+.tab-details, .tab-chip-count {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.tab-progress { color: #1d4ed8; font-size: 13px; }
+.tab-history { color: #64748b; font-size: 11px; }
+.refresh-one {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: #1d4ed8;
+  background: transparent;
+  font-size: 18px;
+  cursor: pointer;
+}
+.refresh-one:enabled:hover { background: #dbeafe; }
+.refresh-one:disabled { cursor: default; color: #64748b; }
+.refresh-active { color: #1d4ed8; }
+@media (prefers-reduced-motion: no-preference) {
+  .refresh-active { animation: tab-rotate 1.1s linear infinite; }
+  @keyframes tab-rotate { to { transform: rotate(360deg); } }
+}
+
 .tab-chip-selected {
   border-color: #93c5fd;
   background: #eff6ff;
@@ -2052,6 +2185,36 @@ onUnmounted(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.schedule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.schedule-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.schedule-input {
+  min-height: 30px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 13px;
+  color: #111827;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+
+.schedule-hint {
+  font-size: 12px;
+  color: #6b7280;
 }
 
 /* 日志区 */

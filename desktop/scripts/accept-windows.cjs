@@ -1,3 +1,5 @@
+// accept-windows.ps1 传入打包程序及报告路径，Playwright 驱动 Electron 并输出 JSON。
+// 仅使用临时档案、本机虚构只读接口与 shared/types 定义的状态，验证 src/App.vue 的操作流程。
 'use strict'
 
 const assert = require('node:assert/strict')
@@ -17,12 +19,12 @@ const routes = {
   icon: '/favicon.ico',
 }
 
-function mockService(counts) {
-  const fields = { iskxk: 1, isinxksj: 1, xkxnm: 2026, xkxqm: 3, jg_id_1: '01', zyh_id: 1001, njdm_id: 2025, bh_id: 'B01' }
+function mockService(counts, scenario) {
+  const fields = { csrftoken: 'fixture', iskxk: 1, isinxksj: 1, xkxnm: 2026, xkxqm: 3, jg_id_1: '01', zyh_id: 1001, njdm_id: 2025, bh_id: 'B01' }
   const html = Object.entries(fields).map(([key, value]) => '<input type="hidden" id="' + key + '" value="' + value + '">').join('')
   const body = {
     index: html + '<a id="tab_kklx_01" onclick="queryCourse(this,\'01\',\'XKZ_TEST\',\'2025\',\'1001\',\'1\')">主修课程</a>',
-    tab: '<input type="hidden" id="rwlx" value="1"><input type="hidden" id="xklc" value="1">',
+    tab: '<input type="hidden" id="csrftoken" value="fixture"><input type="hidden" id="rwlx" value="1"><input type="hidden" id="xklc" value="1">',
     courses: JSON.stringify({ tmpList: [{ kch: '660001', kch_id: 'TEST', kcmc: '验收课程', jxb_id: 'JS1', jxbmc: 'TEST-01' }] }),
     details: JSON.stringify([{ jxb_id: 'JS1', jxbmc: 'TEST-01', jsxx: '01/示例教师/A', jxbrl: '50', yxzrs: '10', do_jxb_id: 'TEST_ONLY' }]),
     chosen: '[]',
@@ -35,8 +37,21 @@ function mockService(counts) {
       return response.writeHead(404).end()
     }
     counts[key]++
+    // 只模拟列表请求失败，验证保留上次计数且不会退出登录。
+    if (key === 'courses' && scenario.failCourse) return response.writeHead(503).end()
+    if (key === 'index' && scenario.expired) {
+      response.setHeader('Set-Cookie', 'mocktest=expired; Path=/')
+      return response.end('<form><input id="yhm"><input type="password" id="mm">用户登录</form>')
+    }
+    if (key === 'index' && scenario.refresh) {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.setHeader('Set-Cookie', 'mocktest=refresh' + scenario.refresh + '; Path=/')
+      return response.end(body.index +
+        '<a onclick="queryCourse(this,\'05\',\'XKZ_PE\',\'2025\',\'1001\',\'2\')">体育分项</a>' +
+        '<a onclick="queryCourse(this,\'07\',\'XKZ_EN\',\'2025\',\'1001\',\'3\')">英语分项</a>')
+    }
     response.setHeader('Content-Type', ['index', 'tab'].includes(key) ? 'text/html; charset=utf-8' : 'application/json')
-    response.setHeader('Set-Cookie', 'mocktest=example; Path=/')
+    if (!scenario.refresh) response.setHeader('Set-Cookie', 'mocktest=example; Path=/')
     response.end(body[key])
   })
 }
@@ -82,7 +97,8 @@ async function run(report) {
   report.hostNodeOnPath = env.GRABBER_ACCEPT_NODE === 'True'
   report.elevated = env.GRABBER_ACCEPT_ELEVATED === 'True'
   const counts = report.requests = { rejected: 0, ...Object.fromEntries(Object.keys(routes).map(key => [key, 0])) }
-  const server = mockService(counts)
+  const scenario = { refresh: 0, expired: false }
+  const server = mockService(counts, scenario)
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'Grabber 离线验收 '))
   let app, page
   const settings = () => page.evaluate(() => window.grabberApi.getSettings())
@@ -262,6 +278,98 @@ async function run(report) {
     report.stopped = true
     const scopeDir = path.join(userData, 'grabber-data', 'sites', scopeId)
     const stateFiles = ['state.json', 'templates.json'].map(name => path.join(scopeDir, name))
+    // 从界面实际点击，使用新 runId 区分上一轮的空闲快照。
+    const refresh = async (testId = 'connect-refresh-btn') => {
+      const previous = (await status()).runId
+      const started = Date.now()
+      await page.getByTestId(testId).click()
+      if (scenario.refresh === 1) {
+        await page.getByTestId('refresh-tab-07').waitFor()
+        report.listVisibleMs = Date.now() - started
+        assert.ok((await status()).busy)
+        assert.ok(await page.getByTestId('refresh-tab-05').isDisabled())
+        assert.ok(await page.getByTestId('start-btn').isEnabled())
+        assert.ok(await page.getByTestId('scheduled-start-time').isEnabled())
+        await page.getByTestId('refresh-progress').waitFor()
+        await page.getByTestId('add-target-btn').click()
+        await input.fill('660002')
+        await input.press('Enter')
+        await until(async () => (await settings()).targets.length === 2, '后台刷新时添加课程')
+        await page.getByRole('button', { name: /删除 .*660002/ }).click()
+        await until(async () => (await settings()).targets.length === 1, '后台刷新时删除课程')
+        await verifyScope()
+        assert.ok((await status()).busy)
+        report.editDuringRefresh = true
+      }
+      await until(async () => {
+        const current = await status()
+        return current.runId !== previous && !current.busy
+      }, '刷新分项', 30000)
+      if (scenario.refresh === 1) report.allCountsMs = Date.now() - started
+      return status()
+    }
+    report.refreshes = []
+    for (const round of [1, 2]) {
+      scenario.refresh = round
+      const previous = counts.courses
+      const result = await refresh()
+      assert.equal(result.connection, 'authenticated')
+      assert.equal(result.activeScope.scopeId, scopeId)
+      assert.equal(counts.courses - previous, 3)
+      assert.deepEqual(result.tabs.map(tab => [tab.kklxdm, tab.count]), [['01', 1], ['05', 1], ['07', 1]])
+      await page.getByTestId('connection-badge').filter({ hasText: '已登录' }).waitFor()
+      const savedState = JSON.parse(fs.readFileSync(stateFiles[0], 'utf8'))
+      assert.ok(savedState.cookies.some(cookie => cookie.name === 'mocktest' && cookie.value === 'refresh' + round))
+      report.refreshes.push({ round, connection: result.connection, counts: result.tabs.map(tab => tab.count) })
+    }
+    // 单项只查一次，未选分项保留原时间，故障不得将已知数量重置为零。
+    scenario.refresh = 3
+    const original = (await status()).tabs
+    const previousCourses = counts.courses
+    const single = await refresh('refresh-tab-05')
+    assert.equal(counts.courses - previousCourses, 1)
+    assert.equal(single.tabs[0].updatedAt, original[0].updatedAt)
+    assert.equal(single.tabs[2].updatedAt, original[2].updatedAt)
+    assert.ok(single.tabs[1].updatedAt > original[1].updatedAt)
+    scenario.failCourse = true
+    const failed = await refresh('refresh-tab-05')
+    assert.equal(failed.connection, 'authenticated')
+    assert.equal(failed.tabs[1].status, 'failed')
+    assert.equal(failed.tabs[1].count, 1)
+    assert.equal(failed.tabs[1].updatedAt, single.tabs[1].updatedAt)
+    assert.ok(failed.tabs[1].cached)
+    scenario.failCourse = false
+    report.singleRefreshAndFailure = true
+
+    // 在切页等待中发起模拟运行，再验证预约同样可打断刷新。立即取消预约，避免实际到点。
+    for (const scheduled of [false, true]) {
+      await page.getByTestId('connect-refresh-btn').click()
+      await until(async () => !!(await status()).refreshProgress, '等待后台刷新进度')
+      if (scheduled) {
+        const future = new Date(Date.now() + 600000)
+        await page.getByTestId('scheduled-start-time').fill(new Date(future.getTime() - future.getTimezoneOffset() * 60000).toISOString().slice(0, 16))
+        await page.getByTestId('schedule-start-btn').click()
+      } else {
+        await page.getByTestId('start-btn').click()
+      }
+      await until(async () => {
+        const current = await status()
+        return current.operation === 'run' && current.busy && (!scheduled || current.phase === 'scheduled')
+      }, '任务优先于后台刷新')
+      assert.equal((await status()).refreshProgress, undefined)
+      await page.getByTestId('stop-btn').click()
+      await until(async () => !(await status()).busy, '优先任务停止')
+    }
+    report.taskPriority = true
+    scenario.refresh = 0
+    scenario.expired = true
+    const beforeExpiry = fs.readFileSync(stateFiles[0])
+    assert.equal((await refresh()).connection, 'expired')
+    await page.getByTestId('connection-badge').filter({ hasText: '会话过期' }).waitFor()
+    assert.ok(beforeExpiry.equals(fs.readFileSync(stateFiles[0])), '过期响应覆盖了登录状态')
+    report.expiredStatePreserved = true
+    scenario.expired = false
+    const beforeClear = { ...counts }
     await clearSession.click()
     await page.getByTestId('cancel-clear-session').click()
     await page.getByTestId('cancel-clear-session').waitFor({ state: 'hidden' })
@@ -270,9 +378,10 @@ async function run(report) {
     await page.getByTestId('confirm-clear-session').click()
     await until(async () => (await status()).connection === 'disconnected', '清除当前登录')
     assert.ok(stateFiles.every(file => !fs.existsSync(file)))
+    assert.ok(!fs.existsSync(path.join(scopeDir, 'tab-counts.json')))
     assert.deepEqual((await status()).tabs, [])
     await verifyScope()
-    assert.deepEqual(counts, stopped, '清除登录时发出了网络请求')
+    assert.deepEqual(counts, beforeClear, '清除登录时发出了网络请求')
     report.sessionCleared = true
     await closeWindow()
     await launch()
